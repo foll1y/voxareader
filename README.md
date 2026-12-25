@@ -24,7 +24,7 @@
 
 ## Как скачать и установить APK
 
-1. Откройте раздел **[Releases](https://github.com/foll1y/voxareader/releases)** и скачайте **`VoxaReader-v0.3.2.apk`** из последнего релиза.
+1. Откройте раздел **[Releases](https://github.com/foll1y/voxareader/releases)** и скачайте **`VoxaReader-v0.4.0.apk`** из последнего релиза.
 2. Перенесите APK на Android-телефон (Android 8.0+, `arm64-v8a` или `armeabi-v7a`) и установите, разрешив установку из этого источника.
 3. Свежие промежуточные сборки из `main` также доступны во вкладке **Actions** → последний успешный запуск **Android Build & Test** → артефакт `voxareader-debug-apk`.
 

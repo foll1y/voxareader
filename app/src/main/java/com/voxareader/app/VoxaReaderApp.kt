@@ -113,7 +113,7 @@ class VoxaReaderApp : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         if (!::supertonicOfflineTtsEngine.isInitialized) return
-        val shouldUnload = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+        val shouldUnload = level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
             (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && !playbackController.state.value.isPlaying)
         if (shouldUnload) {
             appScope.launch {
