@@ -208,4 +208,28 @@ fun SettingsScreen(
             )
         }
     }
+
+    if (uiState.pendingPlaintextApiKeyConsent != null) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = viewModel::dismissPlaintextApiKeyConsent,
+            title = { Text("Android Keystore недоступен") },
+            text = {
+                Text(
+                    "Не удалось зашифровать API-ключ через системный Android Keystore. " +
+                        "Ключ не будет сохранён в открытом виде без вашего согласия. " +
+                        "Сохранить его без шифрования в локальной директории noBackupFilesDir (исключена из облачного бэкапа)?",
+                )
+            },
+            confirmButton = {
+                androidx.compose.material3.Button(onClick = viewModel::confirmSaveApiKeyWithoutEncryption) {
+                    Text("Сохранить без шифрования")
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = viewModel::dismissPlaintextApiKeyConsent) {
+                    Text("Отмена")
+                }
+            },
+        )
+    }
 }

@@ -56,6 +56,7 @@ class PronunciationViewModelTest {
             },
             onRulesChanged = onRulesChanged,
             ioDispatcher = testDispatcher,
+            computeDispatcher = testDispatcher,
         )
         return vm to rulesFlow
     }
@@ -124,5 +125,21 @@ class PronunciationViewModelTest {
         assertEquals("эй-пи-ай", rulesFlow.value.first { it.id == 1L }.replacement)
         assertEquals(2, refreshCount)
         assertEquals("Словарь — обновлено: 1", messages.last())
+    }
+
+    @Test
+    fun saveRuleRejectsUnsafeRegexAndEmitsError() = runTest(testDispatcher) {
+        var refreshCount = 0
+        val (vm, rulesFlow) = createVm(onRulesChanged = { refreshCount++ })
+        val messages = mutableListOf<String>()
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.events.collect { messages.add(it) } }
+
+        vm.saveRule(existing = null, pattern = "(a+)+$", replacement = "x", isRegex = true)
+        advanceUntilIdle()
+
+        assertTrue(rulesFlow.value.isEmpty())
+        assertEquals(0, refreshCount)
+        assertEquals(1, messages.size)
+        assertTrue(messages.first().contains("regex", ignoreCase = true))
     }
 }

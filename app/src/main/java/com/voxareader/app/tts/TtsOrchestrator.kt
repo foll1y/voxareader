@@ -4,18 +4,20 @@ import com.voxareader.app.data.db.PronunciationRuleEntity
 import com.voxareader.app.data.prefs.AppSettings
 import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.parser.TextPreprocessor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 
 class TtsOrchestrator(
     private val cacheManager: AudioCacheManager,
@@ -32,30 +34,78 @@ class TtsOrchestrator(
 ) {
 
     private class InFlightEntry(
+        val key: String,
         val docId: Long,
-        val task: Deferred<Result<SynthesisResult>>,
-        val waiters: AtomicInteger = AtomicInteger(0),
-        val started: AtomicBoolean = AtomicBoolean(false),
-    )
+        val paragraphIndex: Int,
+        val docGeneration: Long,
+        val priorityToken: PriorityToken,
+        var state: SynthesisTaskState = SynthesisTaskState.Created,
+        var waiters: Int = 1,
+        var cancelledExternally: Boolean = false,
+    ) {
+        lateinit var task: Deferred<Result<SynthesisResult>>
+    }
 
     private val _engineStatus = MutableStateFlow<PlaybackEngineStatus>(PlaybackEngineStatus.Idle)
     val engineStatus: StateFlow<PlaybackEngineStatus> = _engineStatus.asStateFlow()
 
     private val inFlightLock = Any()
     private val inFlightTasks = HashMap<String, InFlightEntry>()
+    private val documentGenerations = HashMap<Long, Long>()
 
     fun cancelPendingForDocument(docId: Long) {
+        val toCancel = mutableListOf<Deferred<Result<SynthesisResult>>>()
         synchronized(inFlightLock) {
             val iterator = inFlightTasks.entries.iterator()
             while (iterator.hasNext()) {
                 val entry = iterator.next().value
-                if (entry.docId == docId && !entry.started.get()) {
-                    entry.task.cancel()
+                if (entry.docId == docId && entry.state.isPending()) {
+                    entry.state = SynthesisTaskState.Cancelled
+                    entry.cancelledExternally = true
+                    toCancel.add(entry.task)
                     iterator.remove()
                 }
             }
         }
+        toCancel.forEach { it.cancel() }
     }
+
+    fun cancelForDocument(docId: Long, includeRunning: Boolean = true) {
+        val toCancel = mutableListOf<Deferred<Result<SynthesisResult>>>()
+        synchronized(inFlightLock) {
+            documentGenerations[docId] = (documentGenerations[docId] ?: 0L) + 1L
+            val iterator = inFlightTasks.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next().value
+                val shouldCancel = entry.docId == docId && (includeRunning || entry.state.isPending())
+                if (shouldCancel) {
+                    entry.state = SynthesisTaskState.Cancelled
+                    entry.cancelledExternally = true
+                    toCancel.add(entry.task)
+                    iterator.remove()
+                }
+            }
+        }
+        toCancel.forEach { it.cancel() }
+    }
+
+    internal fun debugTaskState(docId: Long, paragraphIndex: Int): SynthesisTaskState? {
+        synchronized(inFlightLock) {
+            return inFlightTasks.values
+                .firstOrNull { it.docId == docId && it.paragraphIndex == paragraphIndex }
+                ?.state
+        }
+    }
+
+    internal fun debugWaiterCount(docId: Long, paragraphIndex: Int): Int {
+        synchronized(inFlightLock) {
+            return inFlightTasks.values
+                .firstOrNull { it.docId == docId && it.paragraphIndex == paragraphIndex }
+                ?.waiters ?: 0
+        }
+    }
+
+    internal fun debugInFlightCount(): Int = synchronized(inFlightLock) { inFlightTasks.size }
 
     suspend fun getOrSynthesize(
         docId: Long,
@@ -64,6 +114,7 @@ class TtsOrchestrator(
         language: String,
         priority: SynthesisPriority = SynthesisPriority.HIGH,
     ): Result<SynthesisResult> {
+        val currentDocGen = synchronized(inFlightLock) { documentGenerations[docId] ?: 0L }
         val settings = settingsProvider()
         val rules = rulesProvider()
         val preparedText = TextPreprocessor.applyRules(rawText, rules).trim()
@@ -86,6 +137,9 @@ class TtsOrchestrator(
 
         // 1. Exact cache hit for currently configured engine, voice & prepared text
         cacheManager.findExact(docId, paragraphIndex, preferredEngine, preferredVoiceKey, preparedText, preferredExt)?.let { cached ->
+            if (isDocumentGenerationStale(docId, currentDocGen)) {
+                return Result.failure(CancellationException("Синтез отменён для устаревшего документа"))
+            }
             val label = "Кэш (${shortLabel(preferredEngine)})"
             _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
             return Result.success(SynthesisResult(cached, preferredEngine, fromCache = true, badgeLabel = label))
@@ -93,71 +147,121 @@ class TtsOrchestrator(
 
         // 2. Deduplicate concurrent synthesis for the exact same paragraph, voice & prepared text
         val inFlightKey = "$docId:$paragraphIndex:${preferredEngine.name}:$preferredVoiceKey:${cacheManager.shortHash(preparedText)}"
+        var shouldPromote = false
         val entry = synchronized(inFlightLock) {
+            val latestDocGen = documentGenerations[docId] ?: 0L
+            if (latestDocGen != currentDocGen) {
+                return Result.failure(CancellationException("Синтез отменён для устаревшего документа"))
+            }
             val existing = inFlightTasks[inFlightKey]
-            if (existing != null && existing.task.isActive) {
-                existing.waiters.incrementAndGet()
+            if (existing != null &&
+                existing.docGeneration == currentDocGen &&
+                !existing.cancelledExternally &&
+                existing.state.isActive() &&
+                existing.task.isActive
+            ) {
+                existing.waiters++
+                if (priority == SynthesisPriority.HIGH) {
+                    shouldPromote = true
+                }
                 existing
             } else {
-                lateinit var created: InFlightEntry
+                val created = InFlightEntry(
+                    key = inFlightKey,
+                    docId = docId,
+                    paragraphIndex = paragraphIndex,
+                    docGeneration = currentDocGen,
+                    priorityToken = PriorityToken(priority),
+                    state = SynthesisTaskState.Created,
+                    waiters = 1,
+                )
                 val task = synthesisScope.async(start = CoroutineStart.LAZY) {
                     try {
                         synthesizeInternal(
-                            docId = docId,
-                            paragraphIndex = paragraphIndex,
+                            entry = created,
                             preparedText = preparedText,
                             language = language,
                             settings = settings,
                             preferredEngine = preferredEngine,
                             voiceKeyForEngine = voiceKeyForEngine,
-                            priority = priority,
-                            startedFlag = created.started,
                         )
+                    } catch (e: CancellationException) {
+                        markTerminalState(created, SynthesisTaskState.Cancelled)
+                        throw e
+                    } catch (e: Throwable) {
+                        markTerminalState(created, SynthesisTaskState.Failed)
+                        throw e
                     } finally {
                         synchronized(inFlightLock) {
+                            if (created.state.isActive()) {
+                                created.state = SynthesisTaskState.Cancelled
+                            }
                             if (inFlightTasks[inFlightKey] === created) {
                                 inFlightTasks.remove(inFlightKey)
                             }
                         }
                     }
                 }
-                created = InFlightEntry(
-                    docId = docId,
-                    task = task,
-                    waiters = AtomicInteger(1),
-                )
+                created.task = task
                 inFlightTasks[inFlightKey] = created
                 created
             }
         }
-        entry.task.start()
-        return try {
+
+        if (shouldPromote) {
+            entry.priorityToken.promoteTo(SynthesisPriority.HIGH)
+        }
+
+        val result = try {
+            entry.task.start()
             entry.task.await()
         } finally {
-            if (entry.waiters.decrementAndGet() <= 0 && !entry.started.get()) {
-                entry.task.cancel()
+            var taskToCancel: Deferred<Result<SynthesisResult>>? = null
+            synchronized(inFlightLock) {
+                entry.waiters = (entry.waiters - 1).coerceAtLeast(0)
+                if (entry.waiters == 0 && entry.state.isActive()) {
+                    entry.state = SynthesisTaskState.Cancelled
+                    entry.cancelledExternally = true
+                    if (inFlightTasks[inFlightKey] === entry) {
+                        inFlightTasks.remove(inFlightKey)
+                    }
+                    taskToCancel = entry.task
+                }
             }
+            taskToCancel?.cancel()
+        }
+
+        val invalidated = synchronized(inFlightLock) {
+            entry.cancelledExternally || entry.docGeneration != (documentGenerations[docId] ?: 0L)
+        }
+        return if (invalidated) {
+            Result.failure(CancellationException("Синтез отменён для устаревшего документа"))
+        } else {
+            result
         }
     }
 
     private suspend fun synthesizeInternal(
-        docId: Long,
-        paragraphIndex: Int,
+        entry: InFlightEntry,
         preparedText: String,
         language: String,
         settings: AppSettings,
         preferredEngine: TtsEngineChoice,
         voiceKeyForEngine: (TtsEngineChoice) -> String,
-        priority: SynthesisPriority,
-        startedFlag: AtomicBoolean,
     ): Result<SynthesisResult> {
+        val docId = entry.docId
+        val paragraphIndex = entry.paragraphIndex
+        ensureEntryActive(entry)
+
         val preferredVoiceKey = voiceKeyForEngine(preferredEngine)
         val preferredExt = engineInstance(preferredEngine)?.fileExtension ?: "mp3"
 
         // Re-check cache right inside task in case a sibling finished before we started
         cacheManager.findExact(docId, paragraphIndex, preferredEngine, preferredVoiceKey, preparedText, preferredExt)?.let { cached ->
+            ensureEntryActive(entry)
+            markTerminalState(entry, SynthesisTaskState.Completed)
             val label = "Кэш (${shortLabel(preferredEngine)})"
-            _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
+            updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = false))
             return Result.success(SynthesisResult(cached, preferredEngine, fromCache = true, badgeLabel = label))
         }
 
@@ -166,8 +270,10 @@ class TtsOrchestrator(
         // If offline and any higher-quality cached audio exists matching current preparedText, use it immediately
         if (!online) {
             cacheManager.findAnyForParagraph(docId, paragraphIndex, preparedText)?.let { (cached, cachedEngine) ->
+                ensureEntryActive(entry)
+                markTerminalState(entry, SynthesisTaskState.Completed)
                 val label = "Кэш (${shortLabel(cachedEngine)})"
-                _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
+                updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = false))
                 return Result.success(SynthesisResult(cached, cachedEngine, fromCache = true, badgeLabel = label))
             }
         }
@@ -177,26 +283,34 @@ class TtsOrchestrator(
         if (chain.isEmpty()) {
             // Also check any fallback cache matching current preparedText even if online preferred engine unavailable
             cacheManager.findAnyForParagraph(docId, paragraphIndex, preparedText)?.let { (cached, cachedEngine) ->
+                ensureEntryActive(entry)
+                markTerminalState(entry, SynthesisTaskState.Completed)
                 val label = "Кэш (${shortLabel(cachedEngine)})"
-                _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
+                updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = false))
                 return Result.success(SynthesisResult(cached, cachedEngine, fromCache = true, badgeLabel = label))
             }
+            markTerminalState(entry, SynthesisTaskState.Failed)
             val msg = "Нет подключения к интернету и офлайн-резерв отключён"
-            _engineStatus.value = PlaybackEngineStatus.Error(msg)
+            if (entry.priorityToken.priority == SynthesisPriority.HIGH) {
+                updateStatusIfActive(entry, PlaybackEngineStatus.Error(msg))
+            }
             return Result.failure(IOException(msg))
         }
 
         var lastError: Throwable? = null
         for ((index, candidate) in chain.withIndex()) {
+            ensureEntryActive(entry)
             val engine = engineInstance(candidate) ?: continue
             val voiceKey = voiceKeyForEngine(candidate)
             val target = cacheManager.targetFile(docId, paragraphIndex, candidate, voiceKey, preparedText, engine.fileExtension)
 
             // Check cache for this fallback candidate too
             cacheManager.findExact(docId, paragraphIndex, candidate, voiceKey, preparedText, engine.fileExtension)?.let { cached ->
+                ensureEntryActive(entry)
+                markTerminalState(entry, SynthesisTaskState.Completed)
                 val isFallback = index > 0 || candidate != preferredEngine
                 val label = "Кэш (${shortLabel(candidate)})"
-                _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = isFallback)
+                updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = isFallback))
                 return Result.success(SynthesisResult(cached, candidate, fromCache = true, badgeLabel = label))
             }
 
@@ -207,22 +321,40 @@ class TtsOrchestrator(
                 TtsEngineChoice.SYSTEM_ANDROID -> "default"
             }
 
-            startedFlag.set(true)
-            val result = if (candidate == TtsEngineChoice.SUPERTONIC_OFFLINE && engine is SupertonicOfflineTtsEngine) {
-                engine.synthesizeToFile(preparedText, language, voiceId, target, priority = priority)
+            val result = if (engine is PriorityAwareTtsEngine) {
+                engine.synthesizeToFile(
+                    text = preparedText,
+                    language = language,
+                    voiceId = voiceId,
+                    outputFile = target,
+                    priorityToken = entry.priorityToken,
+                    onStateChanged = { newState -> updateEntryState(entry, newState) },
+                )
             } else {
+                updateEntryState(entry, SynthesisTaskState.Running)
                 engine.synthesizeToFile(preparedText, language, voiceId, target)
             }
+
+            val err = result.exceptionOrNull()
+            if (err is CancellationException) {
+                throw err
+            }
+
             if (result.isSuccess) {
                 val outFile = result.getOrThrow()
+                if (isEntryInvalidated(entry) || !currentCoroutineContext().isActive) {
+                    markTerminalState(entry, SynthesisTaskState.Cancelled)
+                    throw CancellationException("Задача синтеза отменена")
+                }
                 cacheManager.removeStaleVariants(docId, paragraphIndex, candidate, voiceKey, outFile)
                 val evicted = cacheManager.evictIfNeeded(protectedDocId = docId)
                 if (evicted.isNotEmpty()) {
                     onCacheEvicted?.invoke(evicted)
                 }
+                markTerminalState(entry, SynthesisTaskState.Completed)
                 val isFallback = candidate != preferredEngine
                 val label = if (isFallback) "${shortLabel(candidate)} (резерв)" else shortLabel(candidate)
-                _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = isFallback)
+                updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = isFallback))
                 return Result.success(
                     SynthesisResult(
                         file = outFile,
@@ -232,14 +364,64 @@ class TtsOrchestrator(
                     ),
                 )
             } else {
-                lastError = result.exceptionOrNull()
+                lastError = err
             }
         }
 
+        markTerminalState(entry, SynthesisTaskState.Failed)
         val errorMsg = lastError?.message ?: "Не удалось озвучить абзац"
-        _engineStatus.value = PlaybackEngineStatus.Error(errorMsg)
+        if (entry.priorityToken.priority == SynthesisPriority.HIGH) {
+            updateStatusIfActive(entry, PlaybackEngineStatus.Error(errorMsg))
+        }
         return Result.failure(lastError ?: IOException(errorMsg))
     }
+
+    private suspend fun ensureEntryActive(entry: InFlightEntry) {
+        currentCoroutineContext().ensureActive()
+        if (isEntryInvalidated(entry)) {
+            throw CancellationException("Задача синтеза отменена")
+        }
+    }
+
+    private fun isDocumentGenerationStale(docId: Long, snapshotGen: Long): Boolean =
+        synchronized(inFlightLock) { (documentGenerations[docId] ?: 0L) != snapshotGen }
+
+    private fun isEntryInvalidated(entry: InFlightEntry): Boolean =
+        synchronized(inFlightLock) {
+            entry.cancelledExternally ||
+                entry.state == SynthesisTaskState.Cancelled ||
+                entry.docGeneration != (documentGenerations[entry.docId] ?: 0L)
+        }
+
+    private fun updateEntryState(entry: InFlightEntry, newState: SynthesisTaskState) {
+        synchronized(inFlightLock) {
+            if (entry.state.isActive() && !entry.cancelledExternally) {
+                entry.state = newState
+            }
+        }
+    }
+
+    private fun markTerminalState(entry: InFlightEntry, terminalState: SynthesisTaskState) {
+        synchronized(inFlightLock) {
+            if (entry.state.isActive()) {
+                entry.state = terminalState
+            }
+        }
+    }
+
+    private fun updateStatusIfActive(entry: InFlightEntry, status: PlaybackEngineStatus) {
+        if (!isEntryInvalidated(entry)) {
+            _engineStatus.value = status
+        }
+    }
+
+    private fun SynthesisTaskState.isPending(): Boolean =
+        this == SynthesisTaskState.Created || this == SynthesisTaskState.WaitingForPermit
+
+    private fun SynthesisTaskState.isActive(): Boolean =
+        this == SynthesisTaskState.Created ||
+            this == SynthesisTaskState.WaitingForPermit ||
+            this == SynthesisTaskState.Running
 
     private fun buildExecutionChain(
         preferred: TtsEngineChoice,

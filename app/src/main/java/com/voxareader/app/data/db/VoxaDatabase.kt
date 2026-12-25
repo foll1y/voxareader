@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [
@@ -13,7 +15,7 @@ import androidx.room.RoomDatabase
         BookmarkEntity::class,
         PronunciationRuleEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = true,
 )
 abstract class VoxaDatabase : RoomDatabase() {
@@ -24,6 +26,17 @@ abstract class VoxaDatabase : RoomDatabase() {
     companion object {
         const val DB_NAME = "voxareader.db"
 
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE documents ADD COLUMN contentFingerprint TEXT NOT NULL DEFAULT ''",
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_documents_contentFingerprint ON documents(contentFingerprint)",
+                )
+            }
+        }
+
         @Volatile
         private var instance: VoxaDatabase? = null
 
@@ -33,7 +46,10 @@ abstract class VoxaDatabase : RoomDatabase() {
                     context.applicationContext,
                     VoxaDatabase::class.java,
                     DB_NAME,
-                ).build().also { instance = it }
+                )
+                    .addMigrations(MIGRATION_1_2)
+                    .build()
+                    .also { instance = it }
             }
         }
     }

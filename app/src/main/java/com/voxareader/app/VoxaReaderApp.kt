@@ -130,6 +130,10 @@ class VoxaReaderApp : Application() {
             sourceUrl = parsed.sourceUrl,
             language = parsed.language,
             totalParagraphs = parsed.paragraphs.size,
+            contentFingerprint = com.voxareader.app.data.backup.DocumentFingerprint.computeFromParsed(
+                sourceType = parsed.sourceType,
+                paragraphs = parsed.paragraphs,
+            ),
         )
         val chapters = parsed.chapters.map {
             ChapterEntity(

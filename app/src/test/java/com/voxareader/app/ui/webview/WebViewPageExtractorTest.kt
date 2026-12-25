@@ -60,4 +60,17 @@ class WebViewPageExtractorTest {
         assertEquals("<html><body><p>Hi</p></body></html>", payload.html)
         assertEquals("Hello world", payload.text)
     }
+
+    @Test
+    fun capsOversizedPayloadAndSelection() {
+        val jsResult = "\"{\\\"html\\\":\\\"${"h".repeat(100)}\\\",\\\"text\\\":\\\"${"t".repeat(100)}\\\"}\""
+        val payload = WebViewPageExtractor.decodePayload(jsResult, maxHtmlChars = 25, maxTextChars = 10)
+        assertEquals(25, payload.html.length)
+        assertEquals(10, payload.text.length)
+
+        val selection = WebViewPageExtractor.decodeSelection("\"${"s".repeat(100)}\"", maxChars = 12)
+        assertEquals(12, selection.length)
+        assertTrue(WebViewPageExtractor.EXTRACT_PAGE_JS.contains("slice(0,maxHtml)"))
+        assertTrue(WebViewPageExtractor.EXTRACT_SELECTION_JS.contains("slice(0,maxText)"))
+    }
 }

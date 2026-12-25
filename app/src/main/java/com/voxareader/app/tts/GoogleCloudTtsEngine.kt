@@ -45,7 +45,7 @@ class GoogleCloudTtsEngine(
         voiceId: String,
         outputFile: File,
     ): Result<File> = withContext(Dispatchers.IO) {
-        runCatching {
+        com.voxareader.app.util.runSuspendCatching {
             val apiKey = apiKeyProvider().trim()
             if (apiKey.isEmpty()) {
                 throw IllegalStateException("Не задан API-ключ Google Cloud TTS")
@@ -70,7 +70,11 @@ class GoogleCloudTtsEngine(
                         val request = buildSynthesizeRequest(apiKey, bodyString)
 
                         httpClient.newCall(request).execute().use { response ->
-                            val rawResp = response.body?.string().orEmpty()
+                            val rawResp = com.voxareader.app.util.BoundedInputReader.readResponseBodyText(
+                                response = response,
+                                maxBytes = com.voxareader.app.util.InputSizeLimits.TTS_HTTP_RESPONSE_MAX_BYTES,
+                                label = "Ответ Google Cloud TTS",
+                            )
                             if (!response.isSuccessful) {
                                 throw IOException("Google Cloud TTS HTTP ${response.code}: ${rawResp.take(200)}")
                             }

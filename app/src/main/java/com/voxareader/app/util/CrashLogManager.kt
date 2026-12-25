@@ -13,6 +13,12 @@ import java.util.Locale
 object CrashLogManager {
     private const val FILE_NAME = "last_crash.txt"
 
+    private val GOOGLE_KEY_REGEX = Regex("AIza[0-9A-Za-z_-]{20,}")
+    private val API_KEY_HEADER_REGEX = Regex("(?im)(X-Goog-Api-Key\\s*:\\s*)([^\\r\\n]+)")
+    private val QUERY_KEY_REGEX = Regex("(?i)([?&]key=)([^&\\s]+)")
+    private val AUTH_HEADER_REGEX = Regex("(?im)(Authorization\\s*:\\s*)([^\\r\\n]+)")
+    private val COOKIE_HEADER_REGEX = Regex("(?im)(Cookie\\s*:\\s*)([^\\r\\n]+)")
+
     @Volatile
     private var installed = false
 
@@ -34,10 +40,20 @@ object CrashLogManager {
                     appendLine()
                     append(sw.toString())
                 }
-                File(appContext.filesDir, FILE_NAME).writeText(report, Charsets.UTF_8)
+                File(appContext.filesDir, FILE_NAME).writeText(sanitizeReport(report), Charsets.UTF_8)
             }
             previousHandler?.uncaughtException(thread, throwable)
         }
+    }
+
+    internal fun sanitizeReport(raw: String): String {
+        var sanitized = raw
+        sanitized = GOOGLE_KEY_REGEX.replace(sanitized, "[REDACTED_API_KEY]")
+        sanitized = API_KEY_HEADER_REGEX.replace(sanitized, "$1[REDACTED]")
+        sanitized = QUERY_KEY_REGEX.replace(sanitized, "$1[REDACTED]")
+        sanitized = AUTH_HEADER_REGEX.replace(sanitized, "$1[REDACTED]")
+        sanitized = COOKIE_HEADER_REGEX.replace(sanitized, "$1[REDACTED]")
+        return sanitized
     }
 
     fun readLastCrash(context: Context): String? {

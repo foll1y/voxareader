@@ -1,5 +1,6 @@
 package com.voxareader.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -13,7 +14,12 @@ object SourceType {
     const val TEXT = "TEXT"
 }
 
-@Entity(tableName = "documents")
+@Entity(
+    tableName = "documents",
+    indices = [
+        Index(value = ["contentFingerprint"]),
+    ],
+)
 data class DocumentEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
@@ -28,6 +34,8 @@ data class DocumentEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val lastOpenedAt: Long = System.currentTimeMillis(),
     val audioCachedCount: Int = 0,
+    @ColumnInfo(defaultValue = "")
+    val contentFingerprint: String = "",
 )
 
 @Entity(

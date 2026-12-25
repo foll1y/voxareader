@@ -88,6 +88,9 @@ interface DocumentDao {
     @Query("UPDATE documents SET audioCachedCount = :count WHERE id = :documentId")
     suspend fun updateAudioCachedCount(documentId: Long, count: Int)
 
+    @Query("UPDATE documents SET contentFingerprint = :fingerprint WHERE id = :documentId")
+    suspend fun updateContentFingerprint(documentId: Long, fingerprint: String)
+
     @Query("UPDATE documents SET audioCachedCount = 0")
     suspend fun resetAllAudioCachedCounts()
 

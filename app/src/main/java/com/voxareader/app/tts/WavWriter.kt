@@ -15,8 +15,12 @@ object WavWriter {
     ): File {
         require(sampleRate > 0) { "Invalid sampleRate: $sampleRate" }
         val bytes = encodePcm16MonoWav(samples, sampleRate)
-        outputFile.parentFile?.mkdirs()
-        FileOutputStream(outputFile).use { it.write(bytes) }
+        com.voxareader.app.util.AtomicFileWriter.writeAtomically(outputFile, minBytes = 44L) { tempFile ->
+            FileOutputStream(tempFile).use {
+                it.write(bytes)
+                it.flush()
+            }
+        }
         return outputFile
     }
 

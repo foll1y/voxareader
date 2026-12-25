@@ -15,6 +15,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Validate release signing secrets
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
+        run: |
+          missing=""
+          [ -n "$RELEASE_KEYSTORE_BASE64" ] || missing="$missing RELEASE_KEYSTORE_BASE64"
+          [ -n "$RELEASE_KEYSTORE_PASSWORD" ] || missing="$missing RELEASE_KEYSTORE_PASSWORD"
+          [ -n "$RELEASE_KEY_ALIAS" ] || missing="$missing RELEASE_KEY_ALIAS"
+          [ -n "$RELEASE_KEY_PASSWORD" ] || missing="$missing RELEASE_KEY_PASSWORD"
+          [ -n "$RELEASE_CERT_SHA256" ] || missing="$missing RELEASE_CERT_SHA256"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required GitHub Secrets for release signing:$missing. See docs/RELEASE_SIGNING.md"
+            exit 1
+          fi
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -33,13 +52,61 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run unit tests and build debug APK
-        run: ./gradlew testDebugUnitTest assembleDebug --stacktrace
+      - name: Decode release keystore into runner temp
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+        run: |
+          umask 077
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.keystore"
+          chmod 600 "${{ runner.temp }}/release.keystore"
+          test -s "${{ runner.temp }}/release.keystore"
 
-      - name: Rename APK for release
+      - name: Run tests, lint, androidTest compile, and build signed release APK
+        env:
+          VOXA_KEYSTORE_PATH: ${{ runner.temp }}/release.keystore
+          VOXA_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          VOXA_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          VOXA_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: ./gradlew testDebugUnitTest lint compileDebugAndroidTestKotlin assembleRelease --stacktrace
+
+      - name: Verify R8 mapping output exists
+        run: test -s app/build/outputs/mapping/release/mapping.txt
+
+      - name: Verify APK signature and certificate SHA-256 fingerprint
+        env:
+          RELEASE_CERT_SHA256: ${{ secrets.RELEASE_CERT_SHA256 }}
+        run: |
+          APK_PATH="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK_PATH"
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+          fi
+          CERT_OUTPUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
+          echo "$CERT_OUTPUT" | grep -E "Verifies|Verified using|Signer #1 certificate DN:|Signer #1 certificate SHA-256 digest:"
+          ACTUAL_SHA256="$(echo "$CERT_OUTPUT" | awk -F': ' '/Signer #1 certificate SHA-256 digest:/ {print $2; exit}' | tr -d ': ' | tr '[:upper:]' '[:lower:]')"
+          EXPECTED_SHA256="$(printf '%s' "$RELEASE_CERT_SHA256" | tr -d ': \r\n' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$ACTUAL_SHA256" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Release APK certificate SHA-256 fingerprint mismatch!"
+            exit 1
+          fi
+          echo "Release APK signature and SHA-256 fingerprint verified."
+
+      - name: Prepare release artifacts and checksum
         env:
           TAG: ${{ github.ref_name }}
-        run: cp app/build/outputs/apk/debug/app-debug.apk "VoxaReader-${TAG}.apk"
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "VoxaReader-${TAG}.apk"
+          sha256sum "VoxaReader-${TAG}.apk" > "VoxaReader-${TAG}.apk.sha256"
+          sha256sum -c "VoxaReader-${TAG}.apk.sha256"
+
+      - name: Upload R8 mapping artifact (CI only, never published to Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: voxareader-r8-mapping-${{ github.ref_name }}
+          path: app/build/outputs/mapping/release/mapping.txt
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Create or update GitHub Release
         env:
@@ -47,9 +114,13 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "VoxaReader-${TAG}.apk" --clobber
+            gh release upload "$TAG" "VoxaReader-${TAG}.apk" "VoxaReader-${TAG}.apk.sha256" --clobber
           else
-            gh release create "$TAG" "VoxaReader-${TAG}.apk" \
+            gh release create "$TAG" "VoxaReader-${TAG}.apk" "VoxaReader-${TAG}.apk.sha256" \
               --title "VoxaReader ${TAG}" \
               --generate-notes
           fi
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${{ runner.temp }}/release.keystore"

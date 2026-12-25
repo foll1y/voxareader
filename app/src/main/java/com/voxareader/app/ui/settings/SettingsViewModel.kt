@@ -9,7 +9,10 @@ import com.voxareader.app.data.prefs.AppSettings
 import com.voxareader.app.data.prefs.ThemeMode
 import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.tts.ModelDownloadState
+import com.voxareader.app.util.BoundedInputReader
 import com.voxareader.app.util.CrashLogManager
+import com.voxareader.app.util.InputSizeLimits
+import com.voxareader.app.util.runSuspendCatching
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -33,6 +36,7 @@ data class SettingsUiState(
     val cacheBytes: Long = 0L,
     val isTestingVoice: Boolean = false,
     val lastCrash: String? = null,
+    val pendingPlaintextApiKeyConsent: String? = null,
 )
 
 sealed interface SettingsEvent {
@@ -68,11 +72,15 @@ class SettingsViewModel(
     private val readLastCrashAction: suspend () -> String?,
     private val clearLastCrashAction: suspend () -> Unit,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val exportBackupToStreamAction: (suspend (OutputStream) -> Unit)? = null,
+    private val importBackupFromStreamAction: (suspend (InputStream) -> String)? = null,
+    private val setGoogleApiKeyWithConsentAction: (suspend (String, Boolean) -> Unit)? = null,
 ) : ViewModel() {
 
     private val cacheBytesFlow = MutableStateFlow(0L)
     private val isTestingVoiceFlow = MutableStateFlow(false)
     private val lastCrashFlow = MutableStateFlow<String?>(null)
+    private val pendingPlaintextConsentFlow = MutableStateFlow<String?>(null)
 
     private val _events = MutableSharedFlow<SettingsEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<SettingsEvent> = _events.asSharedFlow()
@@ -81,21 +89,30 @@ class SettingsViewModel(
         cacheBytesFlow,
         isTestingVoiceFlow,
         lastCrashFlow,
-    ) { cacheBytes, testing, crash ->
-        Triple(cacheBytes, testing, crash)
+        pendingPlaintextConsentFlow,
+    ) { cacheBytes, testing, crash, pendingKey ->
+        LocalSettingsState(cacheBytes, testing, crash, pendingKey)
     }
+
+    private data class LocalSettingsState(
+        val cacheBytes: Long,
+        val isTestingVoice: Boolean,
+        val lastCrash: String?,
+        val pendingPlaintextApiKeyConsent: String?,
+    )
 
     val uiState: StateFlow<SettingsUiState> = combine(
         settingsFlow,
         modelStateFlow,
         localFlow,
-    ) { settings, modelState, (cacheBytes, testing, crash) ->
+    ) { settings, modelState, local ->
         SettingsUiState(
             settings = settings,
             modelState = modelState,
-            cacheBytes = cacheBytes,
-            isTestingVoice = testing,
-            lastCrash = crash,
+            cacheBytes = local.cacheBytes,
+            isTestingVoice = local.isTestingVoice,
+            lastCrash = local.lastCrash,
+            pendingPlaintextApiKeyConsent = local.pendingPlaintextApiKeyConsent,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -194,10 +211,51 @@ class SettingsViewModel(
     }
 
     fun setGoogleApiKey(apiKey: String) {
+        val trimmed = apiKey.trim()
         viewModelScope.launch {
-            setGoogleApiKeyAction(apiKey)
-            _events.tryEmit(SettingsEvent.ShowMessage("API-ключ сохранён локально"))
+            try {
+                val consentSaver = setGoogleApiKeyWithConsentAction
+                if (consentSaver != null) {
+                    consentSaver(trimmed, false)
+                } else {
+                    setGoogleApiKeyAction(trimmed)
+                }
+                pendingPlaintextConsentFlow.value = null
+                _events.tryEmit(SettingsEvent.ShowMessage("API-ключ сохранён локально"))
+            } catch (_: com.voxareader.app.data.prefs.KeystoreUnavailableException) {
+                pendingPlaintextConsentFlow.value = trimmed
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _events.tryEmit(
+                    SettingsEvent.ShowMessage("Не удалось сохранить ключ: ${e.message ?: "ошибка хранилища"}"),
+                )
+            }
         }
+    }
+
+    fun confirmSaveApiKeyWithoutEncryption() {
+        val pendingKey = pendingPlaintextConsentFlow.value ?: return
+        pendingPlaintextConsentFlow.value = null
+        viewModelScope.launch {
+            try {
+                val consentSaver = setGoogleApiKeyWithConsentAction
+                if (consentSaver != null) {
+                    consentSaver(pendingKey, true)
+                } else {
+                    setGoogleApiKeyAction(pendingKey)
+                }
+                _events.tryEmit(SettingsEvent.ShowMessage("API-ключ сохранён без шифрования в защищённой папке"))
+            } catch (e: Throwable) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                _events.tryEmit(
+                    SettingsEvent.ShowMessage("Не удалось сохранить ключ: ${e.message ?: "ошибка хранилища"}"),
+                )
+            }
+        }
+    }
+
+    fun dismissPlaintextApiKeyConsent() {
+        pendingPlaintextConsentFlow.value = null
     }
 
     fun setGoogleVoiceId(voiceId: String) {
@@ -245,11 +303,19 @@ class SettingsViewModel(
     fun exportBackup(openOutputStream: () -> OutputStream?) {
         viewModelScope.launch {
             val res = withContext(ioDispatcher) {
-                runCatching {
-                    val json = exportBackupJsonAction()
+                runSuspendCatching {
                     val out = openOutputStream()
                         ?: throw IllegalStateException("Не удалось открыть файл для записи")
-                    out.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                    val streamAction = exportBackupToStreamAction
+                    if (streamAction != null) {
+                        streamAction(out)
+                    } else {
+                        val json = exportBackupJsonAction()
+                        out.use {
+                            it.write(json.toByteArray(Charsets.UTF_8))
+                            it.flush()
+                        }
+                    }
                 }
             }
             res.onSuccess {
@@ -265,11 +331,22 @@ class SettingsViewModel(
     fun importBackup(openInputStream: () -> InputStream?) {
         viewModelScope.launch {
             val res = withContext(ioDispatcher) {
-                runCatching {
+                runSuspendCatching {
                     val input = openInputStream()
                         ?: throw IllegalStateException("Не удалось открыть файл бэкапа")
-                    val rawJson = input.use { it.readBytes().toString(Charsets.UTF_8) }
-                    importBackupJsonAction(rawJson)
+                    val streamAction = importBackupFromStreamAction
+                    if (streamAction != null) {
+                        streamAction(input)
+                    } else {
+                        val rawJson = input.use {
+                            BoundedInputReader.readUtf8String(
+                                inputStream = it,
+                                maxBytes = InputSizeLimits.BACKUP_JSON_MAX_BYTES,
+                                label = "JSON бэкапа",
+                            )
+                        }
+                        importBackupJsonAction(rawJson)
+                    }
                 }
             }
             res.onSuccess { summary ->
@@ -341,6 +418,14 @@ class SettingsViewModel(
                         },
                         readLastCrashAction = { CrashLogManager.readLastCrash(app) },
                         clearLastCrashAction = { CrashLogManager.clearLastCrash(app) },
+                        exportBackupToStreamAction = { out -> BackupManager.exportToStream(app.database, out) },
+                        importBackupFromStreamAction = { input ->
+                            val s = BackupManager.importFromStream(app.database, input)
+                            "Импортировано: ${s.documentsAdded} док. (объед. ${s.documentsMerged}), ${s.bookmarksAdded} закл., ${s.rulesAdded} правил"
+                        },
+                        setGoogleApiKeyWithConsentAction = { key, allowPlain ->
+                            repo.setGoogleApiKey(key, allowPlaintextFallback = allowPlain)
+                        },
                     ) as T
                 }
             }

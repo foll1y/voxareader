@@ -7,7 +7,9 @@ import java.security.MessageDigest
 class AudioCacheManager(
     private val cacheRootDir: File,
     private val maxSizeBytes: Long = DEFAULT_MAX_CACHE_BYTES,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val cacheLock = Any()
 
     init {
         cacheRootDir.mkdirs()
@@ -40,11 +42,39 @@ class AudioCacheManager(
         extension: String,
     ): File? {
         val file = targetFile(docId, paragraphIndex, engine, voiceKey, preparedText, extension)
-        if (file.exists() && file.length() > 64L) {
-            runCatching { file.setLastModified(System.currentTimeMillis()) }
+        if (file.exists() && file.length() > MIN_AUDIO_BYTES) {
+            runCatching { file.setLastModified(clockMs()) }
             return file
         }
         return null
+    }
+
+    /**
+     * Validates that a cached audio file exists, has non-trivial size, and (for `.wav`) has a valid
+     * RIFF/WAVE header with a sane sample rate.
+     */
+    fun isValidAudioFile(file: File): Boolean {
+        if (!file.exists() || !file.isFile || file.length() <= MIN_AUDIO_BYTES) return false
+        if (file.extension.equals("wav", ignoreCase = true)) {
+            return WavWriter.readWavSampleRate(file) != null
+        }
+        return true
+    }
+
+    /**
+     * Deletes a corrupted or unusable cached file safely under [cacheLock].
+     */
+    fun invalidateFile(file: File): Boolean = synchronized(cacheLock) {
+        if (file.exists() && file.isFile) {
+            val deleted = file.delete()
+            val parent = file.parentFile
+            if (parent != null && parent != cacheRootDir && parent.isDirectory && parent.listFiles().isNullOrEmpty()) {
+                parent.delete()
+            }
+            deleted
+        } else {
+            false
+        }
     }
 
     /**
@@ -62,7 +92,7 @@ class AudioCacheManager(
         val prefix = "${paragraphIndex}_"
         val expectedTextHash = preparedText?.let { shortHash(it) }
         val candidates = dir.listFiles { f ->
-            if (!f.isFile || !f.name.startsWith(prefix) || f.name.endsWith(".tmp") || f.length() <= 64L) {
+            if (!f.isFile || !f.name.startsWith(prefix) || f.name.endsWith(".tmp") || f.length() <= MIN_AUDIO_BYTES) {
                 return@listFiles false
             }
             if (expectedTextHash != null) {
@@ -87,13 +117,13 @@ class AudioCacheManager(
             "supertonic" -> TtsEngineChoice.SUPERTONIC_OFFLINE
             else -> TtsEngineChoice.SYSTEM_ANDROID
         }
-        runCatching { best.setLastModified(System.currentTimeMillis()) }
+        runCatching { best.setLastModified(clockMs()) }
         return best to engine
     }
 
     /**
      * Removes older cached files for the same `(paragraphIndex, engine, voiceKey)` whose
-     * prepared-text hash differs (including legacy 3-part filenames without a text hash).
+     * prepared-text hash differs (including legacy 8-char voice hashes and 3-part filenames).
      */
     fun removeStaleVariants(
         docId: Long,
@@ -101,47 +131,77 @@ class AudioCacheManager(
         engine: TtsEngineChoice,
         voiceKey: String,
         keepFile: File,
-    ) {
+    ) = synchronized(cacheLock) {
         val dir = docDir(docId, create = false)
-        if (!dir.exists()) return
-        val basePrefix = "${paragraphIndex}_${engineTag(engine)}_${shortHash(voiceKey)}"
+        if (!dir.exists()) return@synchronized
+        val currentBase = "${paragraphIndex}_${engineTag(engine)}_${shortHash(voiceKey)}"
+        val legacyBase = "${paragraphIndex}_${engineTag(engine)}_${legacyShortHash(voiceKey)}"
         val stale = dir.listFiles { f ->
             f.isFile &&
                 f.name != keepFile.name &&
                 !f.name.endsWith(".tmp") &&
-                (f.name.startsWith("${basePrefix}_") || f.name.startsWith("${basePrefix}."))
+                (
+                    f.name.startsWith("${currentBase}_") ||
+                        f.name.startsWith("$currentBase.") ||
+                        f.name.startsWith("${legacyBase}_") ||
+                        f.name.startsWith("$legacyBase.")
+                    )
         }.orEmpty()
         for (file in stale) {
-            runCatching { file.delete() }
+            file.delete()
         }
     }
 
     /**
-     * Enforces an LRU total cache size cap, preferring to evict files from documents other than
-     * [protectedDocId]. Returns the set of document IDs that lost at least one cached file.
+     * Enforces an LRU **soft cap** ([maxSizeBytes], evicting down to 85% hysteresis target)
+     * and removes orphaned `.tmp` files older than [ORPHAN_TEMP_MAX_AGE_MS].
+     *
+     * Soft-cap contract:
+     * - Files in [protectedFiles] are never deleted.
+     * - Non-protected documents are evicted oldest-first before touching [protectedDocId].
+     * - If total size still exceeds [maxSizeBytes], oldest files of [protectedDocId] are evicted
+     *   while preserving its newest [MIN_PROTECTED_FILES_TO_KEEP] files plus [protectedFiles].
+     * - If the protected active window alone exceeds [maxSizeBytes], total cache size temporarily
+     *   stays above [maxSizeBytes] rather than deleting audio needed for active playback.
+     *
+     * Returns the set of document IDs that lost at least one cached file.
      */
-    fun evictIfNeeded(protectedDocId: Long? = null): Set<Long> {
-        if (!cacheRootDir.exists() || maxSizeBytes <= 0L) return emptySet()
+    fun evictIfNeeded(
+        protectedDocId: Long? = null,
+        protectedFiles: Set<File> = emptySet(),
+    ): Set<Long> = synchronized(cacheLock) {
+        if (!cacheRootDir.exists() || maxSizeBytes <= 0L) return@synchronized emptySet()
 
-        data class CachedEntry(val file: File, val docId: Long?, val size: Long, val lastModified: Long)
+        val now = clockMs()
+        val protectedPaths = protectedFiles.mapTo(mutableSetOf()) { canonicalOrAbsolutePath(it) }
 
-        val entries = cacheRootDir.walkTopDown()
-            .filter { it.isFile && !it.name.endsWith(".tmp") }
-            .map { file ->
-                val parent = file.parentFile
-                val docId = if (parent?.parentFile == cacheRootDir) parent.name.toLongOrNull() else null
-                CachedEntry(file, docId, file.length(), file.lastModified())
+        data class CachedEntry(val file: File, val docId: Long?, val size: Long, val lastModified: Long, val pathKey: String)
+
+        val entries = mutableListOf<CachedEntry>()
+        for (file in cacheRootDir.walkTopDown()) {
+            if (!file.isFile) continue
+            if (file.name.endsWith(".tmp")) {
+                if (now - file.lastModified() > ORPHAN_TEMP_MAX_AGE_MS) {
+                    file.delete()
+                }
+                continue
             }
-            .toList()
+            val parent = file.parentFile
+            val docId = if (parent?.parentFile == cacheRootDir) parent.name.toLongOrNull() else null
+            entries.add(CachedEntry(file, docId, file.length(), file.lastModified(), canonicalOrAbsolutePath(file)))
+        }
 
         var totalBytes = entries.sumOf { it.size }
-        if (totalBytes <= maxSizeBytes) return emptySet()
+        if (totalBytes <= maxSizeBytes) {
+            pruneEmptyDocDirs()
+            return@synchronized emptySet()
+        }
 
         val targetBytes = (maxSizeBytes * 85L) / 100L
         val evictedDocIds = mutableSetOf<Long>()
 
         val otherEntries = entries
-            .filter { it.docId != protectedDocId }
+            .filter { it.docId != protectedDocId && it.pathKey !in protectedPaths }
             .sortedBy { it.lastModified }
 
         for (entry in otherEntries) {
@@ -157,7 +217,9 @@ class AudioCacheManager(
                 .filter { it.docId == protectedDocId }
                 .sortedBy { it.lastModified }
             val evictableProtected = if (protectedSorted.size > MIN_PROTECTED_FILES_TO_KEEP) {
-                protectedSorted.dropLast(MIN_PROTECTED_FILES_TO_KEEP)
+                protectedSorted
+                    .dropLast(MIN_PROTECTED_FILES_TO_KEEP)
+                    .filter { it.pathKey !in protectedPaths }
             } else {
                 emptyList()
             }
@@ -170,21 +232,23 @@ class AudioCacheManager(
             }
         }
 
-        // Remove any empty document directories created by eviction
+        pruneEmptyDocDirs()
+        evictedDocIds
+    }
+
+    private fun pruneEmptyDocDirs() {
         cacheRootDir.listFiles { f -> f.isDirectory }.orEmpty().forEach { dir ->
             if (dir.listFiles().isNullOrEmpty()) {
                 dir.delete()
             }
         }
-
-        return evictedDocIds
     }
 
     fun countCachedParagraphs(docId: Long): Int {
         val dir = docDir(docId, create = false)
         if (!dir.exists()) return 0
         return dir.listFiles { f ->
-            f.isFile && !f.name.endsWith(".tmp") && f.length() > 64L
+            f.isFile && !f.name.endsWith(".tmp") && f.length() > MIN_AUDIO_BYTES
         }.orEmpty()
             .mapNotNull { it.name.substringBefore('_').toIntOrNull() }
             .distinct()
@@ -198,12 +262,12 @@ class AudioCacheManager(
             .sumOf { it.length() }
     }
 
-    fun deleteDocumentCache(docId: Long) {
+    fun deleteDocumentCache(docId: Long) = synchronized(cacheLock) {
         val dir = docDir(docId, create = false)
         if (dir.exists()) dir.deleteRecursively()
     }
 
-    fun clearAll() {
+    fun clearAll() = synchronized(cacheLock) {
         cacheRootDir.listFiles()?.forEach { it.deleteRecursively() }
     }
 
@@ -214,14 +278,28 @@ class AudioCacheManager(
         TtsEngineChoice.SYSTEM_ANDROID -> "sys"
     }
 
+    private fun canonicalOrAbsolutePath(file: File): String = try {
+        file.canonicalPath
+    } catch (_: Exception) {
+        file.absolutePath
+    }
+
     internal fun shortHash(value: String): String {
         val md = MessageDigest.getInstance("SHA-256")
         val bytes = md.digest(value.toByteArray(Charsets.UTF_8))
-        return bytes.take(4).joinToString("") { "%02x".format(it) }
+        return bytes.take(8).joinToString("") { "%02x".format(it) }
     }
 
+    internal fun legacyShortHash(value: String): String = shortHash(value).take(8)
+
     companion object {
+        /**
+         * Soft total cache cap (512 MB). Eviction targets 85% hysteresis while protecting the active
+         * document's newest [MIN_PROTECTED_FILES_TO_KEEP] files and any explicitly protected files.
+         */
         const val DEFAULT_MAX_CACHE_BYTES: Long = 512L * 1024L * 1024L
-        private const val MIN_PROTECTED_FILES_TO_KEEP: Int = 20
+        const val MIN_PROTECTED_FILES_TO_KEEP: Int = 20
+        const val ORPHAN_TEMP_MAX_AGE_MS: Long = 5L * 60L * 1000L
+        private const val MIN_AUDIO_BYTES: Long = 64L
     }
 }

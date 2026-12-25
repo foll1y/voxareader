@@ -79,7 +79,11 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
 )
 
-class SettingsRepository(private val context: Context) {
+class SettingsRepository internal constructor(
+    private val context: Context,
+    private val apiKeyStore: SecureApiKeyStore,
+) {
+    constructor(context: Context) : this(context, SecureApiKeyStore(context))
 
     private object Keys {
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
@@ -98,7 +102,6 @@ class SettingsRepository(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
-    private val apiKeyStore = SecureApiKeyStore(context)
     private val apiKeyFlow = MutableStateFlow(apiKeyStore.read())
     private val migrationMutex = Mutex()
     @Volatile
@@ -137,17 +140,43 @@ class SettingsRepository(private val context: Context) {
         if (legacyMigrated) return
         migrationMutex.withLock {
             if (legacyMigrated) return
+            val existingState = apiKeyStore.readResult()
+            if (existingState is ApiKeyReadResult.Success && !existingState.isEncrypted) {
+                apiKeyStore.migratePlaintextToEncrypted()
+            }
             val prefs = context.dataStore.data.first()
             val legacyKey = prefs[Keys.GOOGLE_API_KEY]
             if (legacyKey != null) {
                 val trimmed = legacyKey.trim()
-                if (apiKeyFlow.value.isEmpty() && trimmed.isNotEmpty()) {
-                    apiKeyStore.write(trimmed)
-                    apiKeyFlow.value = trimmed
+                if (apiKeyStore.hasEncryptedFile()) {
+                    // Never overwrite an existing encrypted key file during legacy migration
+                    val postCheck = apiKeyStore.readResult()
+                    if (postCheck is ApiKeyReadResult.Success) {
+                        apiKeyFlow.value = postCheck.apiKey
+                        context.dataStore.edit { it.remove(Keys.GOOGLE_API_KEY) }
+                        legacyMigrated = true
+                    }
+                    return@withLock
                 }
-                context.dataStore.edit { it.remove(Keys.GOOGLE_API_KEY) }
+                if (trimmed.isNotEmpty()) {
+                    try {
+                        apiKeyStore.write(trimmed, allowPlaintextFallback = false)
+                        apiKeyFlow.value = trimmed
+                        context.dataStore.edit { it.remove(Keys.GOOGLE_API_KEY) }
+                        legacyMigrated = true
+                    } catch (_: KeystoreUnavailableException) {
+                        // Preserve legacy DataStore key until Keystore succeeds or user explicitly saves
+                    }
+                } else {
+                    context.dataStore.edit { it.remove(Keys.GOOGLE_API_KEY) }
+                    legacyMigrated = true
+                }
+            } else {
+                if (existingState is ApiKeyReadResult.Success) {
+                    apiKeyFlow.value = existingState.apiKey
+                }
+                legacyMigrated = true
             }
-            legacyMigrated = true
         }
     }
 
@@ -169,9 +198,9 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.EDGE_VOICE_ID] = voiceId }
     }
 
-    suspend fun setGoogleApiKey(apiKey: String) {
+    suspend fun setGoogleApiKey(apiKey: String, allowPlaintextFallback: Boolean = false) {
         val trimmed = apiKey.trim()
-        apiKeyStore.write(trimmed)
+        apiKeyStore.write(trimmed, allowPlaintextFallback = allowPlaintextFallback)
         apiKeyFlow.value = trimmed
         context.dataStore.edit { it.remove(Keys.GOOGLE_API_KEY) }
         legacyMigrated = true

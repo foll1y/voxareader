@@ -147,4 +147,58 @@ class SettingsViewModelTest {
         advanceUntilIdle()
         assertNull(vm.uiState.value.lastCrash)
     }
+
+    @Test
+    fun promptsUserConsentBeforeSavingPlaintextApiKeyOnKeystoreFailure() = runTest(testDispatcher) {
+        val savedCalls = mutableListOf<Pair<String, Boolean>>()
+        val vm = SettingsViewModel(
+            settingsFlow = MutableStateFlow(AppSettings()),
+            modelStateFlow = MutableStateFlow(ModelDownloadState.NotInstalled),
+            setTtsEngineAction = {},
+            setAutoOfflineFallbackAction = {},
+            setEdgeVoiceIdAction = {},
+            setGoogleApiKeyAction = {},
+            setGoogleVoiceIdAction = {},
+            setSupertonicSpeakerIdAction = {},
+            setSupertonicStepsAction = {},
+            setLocalPrefetchCountAction = {},
+            setReaderFontSizeSpAction = {},
+            setParagraphPauseMsAction = {},
+            setFocusReadingDimmingAction = {},
+            setThemeModeAction = {},
+            refreshQueueAction = {},
+            refreshModelStateAction = {},
+            startModelDownloadAction = {},
+            cancelModelDownloadAction = {},
+            deleteModelAction = {},
+            testSupertonicVoiceAction = { Result.success(File("/tmp/preview.wav")) },
+            getCacheSizeBytesAction = { 0L },
+            clearAudioCacheAction = {},
+            exportBackupJsonAction = { "{}" },
+            importBackupJsonAction = { "ok" },
+            readLastCrashAction = { null },
+            clearLastCrashAction = {},
+            ioDispatcher = testDispatcher,
+            setGoogleApiKeyWithConsentAction = { key, allowPlain ->
+                savedCalls.add(key to allowPlain)
+                if (!allowPlain) {
+                    throw com.voxareader.app.data.prefs.KeystoreUnavailableException("No keystore")
+                }
+            },
+        )
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
+
+        vm.setGoogleApiKey("AIzaSySecretKey123456")
+        advanceUntilIdle()
+        assertEquals(listOf("AIzaSySecretKey123456" to false), savedCalls)
+        assertEquals("AIzaSySecretKey123456", vm.uiState.value.pendingPlaintextApiKeyConsent)
+
+        vm.confirmSaveApiKeyWithoutEncryption()
+        advanceUntilIdle()
+        assertEquals(
+            listOf("AIzaSySecretKey123456" to false, "AIzaSySecretKey123456" to true),
+            savedCalls,
+        )
+        assertNull(vm.uiState.value.pendingPlaintextApiKeyConsent)
+    }
 }

@@ -1,5 +1,8 @@
 package com.voxareader.app.parser
 
+import com.voxareader.app.util.BoundedInputReader
+import com.voxareader.app.util.InputSizeLimitExceededException
+import com.voxareader.app.util.InputSizeLimits
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -19,6 +22,7 @@ class WebArticleImporter(
         .readTimeout(20, TimeUnit.SECONDS)
         .followRedirects(true)
         .build(),
+    private val maxHtmlBytes: Long = InputSizeLimits.HTML_MAX_BYTES,
 ) {
 
     suspend fun importUrl(rawUrl: String): WebImportResult = withContext(Dispatchers.IO) {
@@ -48,7 +52,7 @@ class WebArticleImporter(
                 if (!response.isSuccessful) {
                     return@withContext WebImportResult.Failure("Ошибка загрузки: HTTP ${response.code}")
                 }
-                val body = response.body?.string().orEmpty()
+                val body = BoundedInputReader.readResponseBodyText(response, maxHtmlBytes, "HTML-страница")
                 if (body.isBlank()) {
                     return@withContext WebImportResult.NeedsWebView(
                         url = finalUrl,
@@ -65,6 +69,8 @@ class WebArticleImporter(
                     )
                 }
             }
+        } catch (e: InputSizeLimitExceededException) {
+            WebImportResult.Failure(e.message ?: "Страница слишком большая для загрузки")
         } catch (e: IOException) {
             WebImportResult.Failure("Сетевая ошибка: ${e.message ?: "не удалось открыть ссылку"}")
         }

@@ -46,7 +46,11 @@ internal fun EditPronunciationRuleDialog(
     var replacement by remember(current) { mutableStateOf(current?.replacement.orEmpty()) }
     var isRegex by remember(current) { mutableStateOf(current?.isRegex ?: false) }
 
-    val regexValid = !isRegex || runCatching { Regex(pattern) }.isSuccess
+    val validation = remember(pattern, replacement, isRegex) {
+        com.voxareader.app.parser.TextPreprocessor.validateRule(pattern.trim(), replacement, isRegex)
+    }
+    val ruleValid = validation is com.voxareader.app.parser.TextPreprocessor.RuleValidationResult.Valid
+    val invalidReason = (validation as? com.voxareader.app.parser.TextPreprocessor.RuleValidationResult.Invalid)?.reason
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -58,7 +62,7 @@ internal fun EditPronunciationRuleDialog(
                     onValueChange = { pattern = it },
                     label = { Text("Что искать") },
                     singleLine = true,
-                    isError = pattern.isNotBlank() && !regexValid,
+                    isError = pattern.isNotBlank() && !ruleValid,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -66,15 +70,16 @@ internal fun EditPronunciationRuleDialog(
                     onValueChange = { replacement = it },
                     label = { Text("Как читать") },
                     singleLine = true,
+                    isError = invalidReason != null && pattern.isNotBlank(),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = isRegex, onCheckedChange = { isRegex = it })
                     Text("Регулярное выражение (regex)")
                 }
-                if (pattern.isNotBlank() && !regexValid) {
+                if (pattern.isNotBlank() && invalidReason != null) {
                     Text(
-                        "Некорректный regex — правило не сработает",
+                        invalidReason,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -84,7 +89,7 @@ internal fun EditPronunciationRuleDialog(
         confirmButton = {
             Button(
                 onClick = { onSave(pattern, replacement, isRegex) },
-                enabled = pattern.isNotBlank() && regexValid,
+                enabled = pattern.isNotBlank() && ruleValid,
             ) {
                 Text("Сохранить")
             }

@@ -1,16 +1,25 @@
 package com.voxareader.app.data.backup
 
+import androidx.room.withTransaction
 import com.voxareader.app.data.db.BookmarkEntity
 import com.voxareader.app.data.db.ChapterEntity
 import com.voxareader.app.data.db.DocumentEntity
 import com.voxareader.app.data.db.ParagraphEntity
 import com.voxareader.app.data.db.PronunciationRuleEntity
 import com.voxareader.app.data.db.VoxaDatabase
+import com.voxareader.app.parser.TextPreprocessor
+import com.voxareader.app.util.BoundedInputStream
+import com.voxareader.app.util.InputSizeLimits
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
+import java.io.InputStream
+import java.io.OutputStream
 
 @Serializable
 data class BackupPayload(
@@ -20,7 +29,7 @@ data class BackupPayload(
     val pronunciationRules: List<BackupPronunciationRule> = emptyList(),
 ) {
     companion object {
-        const val CURRENT_SCHEMA_VERSION = 1
+        const val CURRENT_SCHEMA_VERSION = 2
     }
 }
 
@@ -36,6 +45,7 @@ data class BackupDocument(
     val currentChapterIndex: Int = 0,
     val createdAt: Long = 0L,
     val lastOpenedAt: Long = 0L,
+    val contentFingerprint: String? = null,
     val chapters: List<BackupChapter> = emptyList(),
     val paragraphs: List<BackupParagraph> = emptyList(),
     val bookmarks: List<BackupBookmark> = emptyList(),
@@ -79,7 +89,66 @@ data class BackupImportSummary(
     val documentsMerged: Int,
     val bookmarksAdded: Int,
     val rulesAdded: Int,
+    val rulesSkippedInvalid: Int = 0,
 )
+
+internal interface BackupStorage {
+    suspend fun <T> runInTransaction(block: suspend () -> T): T
+    suspend fun getAllDocuments(): List<DocumentEntity>
+    suspend fun getChapters(documentId: Long): List<ChapterEntity>
+    suspend fun getParagraphs(documentId: Long): List<ParagraphEntity>
+    suspend fun updateContentFingerprint(documentId: Long, fingerprint: String)
+    suspend fun updateProgress(documentId: Long, paragraphIndex: Int, chapterIndex: Int, timestamp: Long)
+    suspend fun insertFullDocument(
+        document: DocumentEntity,
+        chapters: List<ChapterEntity>,
+        paragraphs: List<ParagraphEntity>,
+    ): Long
+    suspend fun getBookmarksForDocument(documentId: Long): List<BookmarkEntity>
+    suspend fun insertBookmark(bookmark: BookmarkEntity): Long
+    suspend fun getAllRules(): List<PronunciationRuleEntity>
+    suspend fun insertRule(rule: PronunciationRuleEntity): Long
+}
+
+private class RoomBackupStorage(private val database: VoxaDatabase) : BackupStorage {
+    private val docDao = database.documentDao()
+    private val bmDao = database.bookmarkDao()
+    private val ruleDao = database.pronunciationRuleDao()
+
+    override suspend fun <T> runInTransaction(block: suspend () -> T): T =
+        database.withTransaction { block() }
+
+    override suspend fun getAllDocuments(): List<DocumentEntity> = docDao.getAllDocuments()
+
+    override suspend fun getChapters(documentId: Long): List<ChapterEntity> = docDao.getChapters(documentId)
+
+    override suspend fun getParagraphs(documentId: Long): List<ParagraphEntity> = docDao.getParagraphs(documentId)
+
+    override suspend fun updateContentFingerprint(documentId: Long, fingerprint: String) =
+        docDao.updateContentFingerprint(documentId, fingerprint)
+
+    override suspend fun updateProgress(
+        documentId: Long,
+        paragraphIndex: Int,
+        chapterIndex: Int,
+        timestamp: Long,
+    ) = docDao.updateProgress(documentId, paragraphIndex, chapterIndex, timestamp)
+
+    override suspend fun insertFullDocument(
+        document: DocumentEntity,
+        chapters: List<ChapterEntity>,
+        paragraphs: List<ParagraphEntity>,
+    ): Long = docDao.insertFullDocument(document, chapters, paragraphs)
+
+    override suspend fun getBookmarksForDocument(documentId: Long): List<BookmarkEntity> =
+        bmDao.getBookmarksForDocument(documentId)
+
+    override suspend fun insertBookmark(bookmark: BookmarkEntity): Long = bmDao.insert(bookmark)
+
+    override suspend fun getAllRules(): List<PronunciationRuleEntity> = ruleDao.getAllRules()
+
+    override suspend fun insertRule(rule: PronunciationRuleEntity): Long = ruleDao.insert(rule)
+}
 
 object BackupManager {
 
@@ -93,19 +162,30 @@ object BackupManager {
 
     fun decodeBackup(rawJson: String): BackupPayload {
         val payload = json.decodeFromString(BackupPayload.serializer(), rawJson)
-        require(payload.schemaVersion in 1..BackupPayload.CURRENT_SCHEMA_VERSION) {
-            "Неподдерживаемая версия бэкапа: ${payload.schemaVersion}"
-        }
+        validateSchemaVersion(payload.schemaVersion)
         return payload
     }
 
-    suspend fun exportJson(database: VoxaDatabase): String = withContext(Dispatchers.IO) {
-        val docDao = database.documentDao()
-        val bmDao = database.bookmarkDao()
-        val ruleDao = database.pronunciationRuleDao()
+    @OptIn(ExperimentalSerializationApi::class)
+    fun decodeBackupFromStream(
+        inputStream: InputStream,
+        maxBytes: Long = InputSizeLimits.BACKUP_JSON_MAX_BYTES,
+    ): BackupPayload {
+        val bounded = BoundedInputStream(inputStream, maxBytes, "JSON бэкапа")
+        val payload = json.decodeFromStream(BackupPayload.serializer(), bounded)
+        validateSchemaVersion(payload.schemaVersion)
+        return payload
+    }
 
-        val docs = docDao.getAllDocuments().map { doc ->
-            val chapters = docDao.getChapters(doc.id).map {
+    private fun validateSchemaVersion(version: Int) {
+        require(version in 1..BackupPayload.CURRENT_SCHEMA_VERSION) {
+            "Неподдерживаемая версия бэкапа: $version"
+        }
+    }
+
+    internal suspend fun exportPayload(storage: BackupStorage): BackupPayload {
+        val docs = storage.getAllDocuments().map { doc ->
+            val chapters = storage.getChapters(doc.id).map {
                 BackupChapter(
                     chapterIndex = it.chapterIndex,
                     title = it.title,
@@ -113,7 +193,13 @@ object BackupManager {
                     endParagraphIndex = it.endParagraphIndex,
                 )
             }
-            val paragraphs = docDao.getParagraphs(doc.id).map {
+            val paragraphEntities = storage.getParagraphs(doc.id)
+            val fingerprint = doc.contentFingerprint.ifBlank {
+                val computed = DocumentFingerprint.computeFromEntities(doc.sourceType, paragraphEntities)
+                storage.updateContentFingerprint(doc.id, computed)
+                computed
+            }
+            val paragraphs = paragraphEntities.map {
                 BackupParagraph(
                     paragraphIndex = it.paragraphIndex,
                     chapterIndex = it.chapterIndex,
@@ -121,7 +207,7 @@ object BackupManager {
                     isHeading = it.isHeading,
                 )
             }
-            val bookmarks = bmDao.getBookmarksForDocument(doc.id).map {
+            val bookmarks = storage.getBookmarksForDocument(doc.id).map {
                 BackupBookmark(
                     chapterIndex = it.chapterIndex,
                     paragraphIndex = it.paragraphIndex,
@@ -134,20 +220,21 @@ object BackupManager {
                 title = doc.title,
                 author = doc.author,
                 sourceType = doc.sourceType,
-                sourceUrl = doc.sourceUrl,
+                sourceUrl = DocumentFingerprint.normalizeSourceUrl(doc.sourceUrl),
                 language = doc.language,
                 totalParagraphs = paragraphs.size,
                 currentParagraphIndex = doc.currentParagraphIndex,
                 currentChapterIndex = doc.currentChapterIndex,
                 createdAt = doc.createdAt,
                 lastOpenedAt = doc.lastOpenedAt,
+                contentFingerprint = fingerprint,
                 chapters = chapters,
                 paragraphs = paragraphs,
                 bookmarks = bookmarks,
             )
         }
 
-        val rules = ruleDao.getAllRules().map {
+        val rules = storage.getAllRules().map {
             BackupPronunciationRule(
                 pattern = it.pattern,
                 replacement = it.replacement,
@@ -156,134 +243,183 @@ object BackupManager {
             )
         }
 
-        encodeBackup(
-            BackupPayload(
-                schemaVersion = BackupPayload.CURRENT_SCHEMA_VERSION,
-                exportedAt = System.currentTimeMillis(),
-                documents = docs,
-                pronunciationRules = rules,
-            ),
+        return BackupPayload(
+            schemaVersion = BackupPayload.CURRENT_SCHEMA_VERSION,
+            exportedAt = System.currentTimeMillis(),
+            documents = docs,
+            pronunciationRules = rules,
         )
+    }
+
+    suspend fun exportJson(database: VoxaDatabase): String = withContext(Dispatchers.IO) {
+        encodeBackup(exportPayload(RoomBackupStorage(database)))
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    suspend fun exportToStream(database: VoxaDatabase, outputStream: OutputStream) =
+        withContext(Dispatchers.IO) {
+            val payload = exportPayload(RoomBackupStorage(database))
+            outputStream.use { out ->
+                json.encodeToStream(BackupPayload.serializer(), payload, out)
+                out.flush()
+            }
+        }
+
+    suspend fun importFromStream(
+        database: VoxaDatabase,
+        inputStream: InputStream,
+        maxBytes: Long = InputSizeLimits.BACKUP_JSON_MAX_BYTES,
+    ): BackupImportSummary = withContext(Dispatchers.IO) {
+        val payload = inputStream.use { decodeBackupFromStream(it, maxBytes) }
+        importPayload(RoomBackupStorage(database), payload)
     }
 
     suspend fun importJson(database: VoxaDatabase, rawJson: String): BackupImportSummary =
         withContext(Dispatchers.IO) {
             val payload = decodeBackup(rawJson)
-            val docDao = database.documentDao()
-            val bmDao = database.bookmarkDao()
-            val ruleDao = database.pronunciationRuleDao()
+            importPayload(RoomBackupStorage(database), payload)
+        }
 
-            val existingDocs = docDao.getAllDocuments().toMutableList()
-            var docsAdded = 0
-            var docsMerged = 0
-            var bookmarksAdded = 0
+    internal suspend fun importPayload(
+        storage: BackupStorage,
+        payload: BackupPayload,
+    ): BackupImportSummary = storage.runInTransaction {
+        val docsByFingerprint = HashMap<String, DocumentEntity>()
+        for (existing in storage.getAllDocuments()) {
+            val fp = existing.contentFingerprint.ifBlank {
+                val paragraphs = storage.getParagraphs(existing.id)
+                val computed = DocumentFingerprint.computeFromEntities(existing.sourceType, paragraphs)
+                storage.updateContentFingerprint(existing.id, computed)
+                computed
+            }
+            docsByFingerprint.putIfAbsent(fp, existing.copy(contentFingerprint = fp))
+        }
 
-            for (bDoc in payload.documents) {
-                val match = existingDocs.firstOrNull { existing ->
-                    if (!bDoc.sourceUrl.isNullOrBlank() && existing.sourceUrl == bDoc.sourceUrl) {
-                        true
-                    } else {
-                        existing.title == bDoc.title &&
-                            existing.sourceType == bDoc.sourceType &&
-                            existing.totalParagraphs == bDoc.paragraphs.size
-                    }
-                }
+        var docsAdded = 0
+        var docsMerged = 0
+        var bookmarksAdded = 0
 
-                val targetDocId = if (match != null) {
-                    docsMerged++
-                    // Update reading progress if backup is newer
-                    if (bDoc.lastOpenedAt > match.lastOpenedAt) {
-                        docDao.updateProgress(
-                            documentId = match.id,
-                            paragraphIndex = bDoc.currentParagraphIndex.coerceIn(0, (bDoc.paragraphs.size - 1).coerceAtLeast(0)),
-                            chapterIndex = bDoc.currentChapterIndex.coerceAtLeast(0),
-                            timestamp = bDoc.lastOpenedAt,
-                        )
-                    }
-                    match.id
-                } else {
-                    val entity = DocumentEntity(
-                        title = bDoc.title,
-                        author = bDoc.author,
-                        sourceType = bDoc.sourceType,
-                        sourceUrl = bDoc.sourceUrl,
-                        language = bDoc.language,
-                        totalParagraphs = bDoc.paragraphs.size,
-                        currentParagraphIndex = bDoc.currentParagraphIndex.coerceIn(0, (bDoc.paragraphs.size - 1).coerceAtLeast(0)),
-                        currentChapterIndex = bDoc.currentChapterIndex.coerceAtLeast(0),
-                        createdAt = if (bDoc.createdAt > 0L) bDoc.createdAt else System.currentTimeMillis(),
-                        lastOpenedAt = if (bDoc.lastOpenedAt > 0L) bDoc.lastOpenedAt else System.currentTimeMillis(),
-                        audioCachedCount = 0,
+        for (bDoc in payload.documents) {
+            val normalizedUrl = DocumentFingerprint.normalizeSourceUrl(bDoc.sourceUrl)
+            val incomingFp = DocumentFingerprint.computeFromBackup(bDoc.sourceType, bDoc.paragraphs)
+            val match = docsByFingerprint[incomingFp]
+
+            val maxValidIndex = (maxOf(match?.totalParagraphs ?: 0, bDoc.paragraphs.size) - 1).coerceAtLeast(0)
+            val targetDocId = if (match != null) {
+                docsMerged++
+                if (bDoc.lastOpenedAt > match.lastOpenedAt) {
+                    val clampedPara = bDoc.currentParagraphIndex.coerceIn(0, maxValidIndex)
+                    val clampedCh = bDoc.currentChapterIndex.coerceAtLeast(0)
+                    storage.updateProgress(
+                        documentId = match.id,
+                        paragraphIndex = clampedPara,
+                        chapterIndex = clampedCh,
+                        timestamp = bDoc.lastOpenedAt,
                     )
-                    val chapters = bDoc.chapters.map {
-                        ChapterEntity(
-                            documentId = 0L,
-                            chapterIndex = it.chapterIndex,
-                            title = it.title,
-                            startParagraphIndex = it.startParagraphIndex,
-                            endParagraphIndex = it.endParagraphIndex,
-                        )
-                    }
-                    val paragraphs = bDoc.paragraphs.map {
-                        ParagraphEntity(
-                            documentId = 0L,
-                            paragraphIndex = it.paragraphIndex,
-                            chapterIndex = it.chapterIndex,
-                            text = it.text,
-                            isHeading = it.isHeading,
-                        )
-                    }
-                    val insertedId = docDao.insertFullDocument(entity, chapters, paragraphs)
-                    existingDocs.add(entity.copy(id = insertedId))
-                    docsAdded++
-                    insertedId
+                    docsByFingerprint[incomingFp] = match.copy(
+                        currentParagraphIndex = clampedPara,
+                        currentChapterIndex = clampedCh,
+                        lastOpenedAt = bDoc.lastOpenedAt,
+                    )
                 }
-
-                val existingBookmarks = bmDao.getBookmarksForDocument(targetDocId)
-                    .map { "${it.paragraphIndex}|${it.note}" }
-                    .toMutableSet()
-                for (bm in bDoc.bookmarks) {
-                    val key = "${bm.paragraphIndex}|${bm.note}"
-                    if (existingBookmarks.add(key)) {
-                        bmDao.insert(
-                            BookmarkEntity(
-                                documentId = targetDocId,
-                                chapterIndex = bm.chapterIndex,
-                                paragraphIndex = bm.paragraphIndex,
-                                quote = bm.quote,
-                                note = bm.note,
-                                createdAt = if (bm.createdAt > 0L) bm.createdAt else System.currentTimeMillis(),
-                            ),
-                        )
-                        bookmarksAdded++
-                    }
+                match.id
+            } else {
+                val now = System.currentTimeMillis()
+                val clampedPara = bDoc.currentParagraphIndex.coerceIn(0, (bDoc.paragraphs.size - 1).coerceAtLeast(0))
+                val entity = DocumentEntity(
+                    title = bDoc.title,
+                    author = bDoc.author,
+                    sourceType = bDoc.sourceType,
+                    sourceUrl = normalizedUrl,
+                    language = bDoc.language,
+                    totalParagraphs = bDoc.paragraphs.size,
+                    currentParagraphIndex = clampedPara,
+                    currentChapterIndex = bDoc.currentChapterIndex.coerceAtLeast(0),
+                    createdAt = if (bDoc.createdAt > 0L) bDoc.createdAt else now,
+                    lastOpenedAt = if (bDoc.lastOpenedAt > 0L) bDoc.lastOpenedAt else now,
+                    audioCachedCount = 0,
+                    contentFingerprint = incomingFp,
+                )
+                val chapters = bDoc.chapters.map {
+                    ChapterEntity(
+                        documentId = 0L,
+                        chapterIndex = it.chapterIndex,
+                        title = it.title,
+                        startParagraphIndex = it.startParagraphIndex,
+                        endParagraphIndex = it.endParagraphIndex,
+                    )
                 }
+                val paragraphs = bDoc.paragraphs.map {
+                    ParagraphEntity(
+                        documentId = 0L,
+                        paragraphIndex = it.paragraphIndex,
+                        chapterIndex = it.chapterIndex,
+                        text = it.text,
+                        isHeading = it.isHeading,
+                    )
+                }
+                val insertedId = storage.insertFullDocument(entity, chapters, paragraphs)
+                docsByFingerprint[incomingFp] = entity.copy(id = insertedId)
+                docsAdded++
+                insertedId
             }
 
-            val existingRuleKeys = ruleDao.getAllRules()
-                .map { "${it.pattern.lowercase()}|${it.isRegex}" }
+            val existingBookmarks = storage.getBookmarksForDocument(targetDocId)
+                .map { bookmarkKey(it.paragraphIndex, it.note, it.quote) }
                 .toMutableSet()
-            var rulesAdded = 0
-            for (r in payload.pronunciationRules) {
-                val key = "${r.pattern.lowercase()}|${r.isRegex}"
-                if (existingRuleKeys.add(key)) {
-                    ruleDao.insert(
-                        PronunciationRuleEntity(
-                            pattern = r.pattern,
-                            replacement = r.replacement,
-                            isRegex = r.isRegex,
-                            enabled = r.enabled,
+            for (bm in bDoc.bookmarks) {
+                val clampedBmPara = bm.paragraphIndex.coerceIn(0, maxValidIndex)
+                val key = bookmarkKey(clampedBmPara, bm.note, bm.quote)
+                if (existingBookmarks.add(key)) {
+                    storage.insertBookmark(
+                        BookmarkEntity(
+                            documentId = targetDocId,
+                            chapterIndex = bm.chapterIndex.coerceAtLeast(0),
+                            paragraphIndex = clampedBmPara,
+                            quote = bm.quote,
+                            note = bm.note,
+                            createdAt = if (bm.createdAt > 0L) bm.createdAt else System.currentTimeMillis(),
                         ),
                     )
-                    rulesAdded++
+                    bookmarksAdded++
                 }
             }
-
-            BackupImportSummary(
-                documentsAdded = docsAdded,
-                documentsMerged = docsMerged,
-                bookmarksAdded = bookmarksAdded,
-                rulesAdded = rulesAdded,
-            )
         }
+
+        val existingRuleKeys = storage.getAllRules()
+            .map { "${it.pattern.lowercase()}|${it.isRegex}" }
+            .toMutableSet()
+        var rulesAdded = 0
+        var rulesSkippedInvalid = 0
+        for (r in payload.pronunciationRules) {
+            val trimmedPattern = r.pattern.trim()
+            if (TextPreprocessor.validateRule(trimmedPattern, r.replacement, r.isRegex) !is TextPreprocessor.RuleValidationResult.Valid) {
+                rulesSkippedInvalid++
+                continue
+            }
+            val key = "${trimmedPattern.lowercase()}|${r.isRegex}"
+            if (existingRuleKeys.add(key)) {
+                storage.insertRule(
+                    PronunciationRuleEntity(
+                        pattern = trimmedPattern,
+                        replacement = r.replacement,
+                        isRegex = r.isRegex,
+                        enabled = r.enabled,
+                    ),
+                )
+                rulesAdded++
+            }
+        }
+
+        BackupImportSummary(
+            documentsAdded = docsAdded,
+            documentsMerged = docsMerged,
+            bookmarksAdded = bookmarksAdded,
+            rulesAdded = rulesAdded,
+            rulesSkippedInvalid = rulesSkippedInvalid,
+        )
+    }
+
+    private fun bookmarkKey(paragraphIndex: Int, note: String, quote: String): String =
+        "$paragraphIndex|$note|${quote.take(80)}"
 }

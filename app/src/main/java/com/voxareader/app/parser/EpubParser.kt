@@ -1,11 +1,11 @@
 package com.voxareader.app.parser
 
 import com.voxareader.app.data.db.SourceType
+import com.voxareader.app.util.BoundedInputReader
+import com.voxareader.app.util.InputSizeLimits
 import org.jsoup.Jsoup
 import org.jsoup.parser.Parser
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.InputStream
 import java.net.URLDecoder
 import java.util.zip.ZipEntry
@@ -13,14 +13,14 @@ import java.util.zip.ZipFile
 
 object EpubParser {
 
-    internal const val MAX_ARCHIVE_BYTES: Long = 150L * 1024L * 1024L
-    internal const val MAX_ENTRY_BYTES: Long = 10L * 1024L * 1024L
-    internal const val MAX_TOTAL_TEXT_BYTES: Long = 50L * 1024L * 1024L
+    internal const val MAX_ARCHIVE_BYTES: Long = InputSizeLimits.EPUB_MAX_ARCHIVE_BYTES
+    internal const val MAX_ENTRY_BYTES: Long = InputSizeLimits.EPUB_MAX_ENTRY_BYTES
+    internal const val MAX_TOTAL_TEXT_BYTES: Long = InputSizeLimits.EPUB_MAX_TOTAL_TEXT_BYTES
 
     fun parse(inputStream: InputStream, fallbackTitle: String = "Книга EPUB"): ParsedDocument {
         val tempFile = File.createTempFile("voxa_epub_", ".epub")
         try {
-            copyBoundedToFile(inputStream, tempFile, MAX_ARCHIVE_BYTES)
+            BoundedInputReader.copyToFile(inputStream, tempFile, MAX_ARCHIVE_BYTES, "Файл EPUB")
             ZipFile(tempFile).use { zipFile ->
                 val entryIndex = buildEntryIndex(zipFile)
                 val reader = ZipTextReader(zipFile, entryIndex, MAX_ENTRY_BYTES, MAX_TOTAL_TEXT_BYTES)
@@ -197,23 +197,6 @@ object EpubParser {
         return result
     }
 
-    private fun copyBoundedToFile(inputStream: InputStream, targetFile: File, maxBytes: Long) {
-        val buf = ByteArray(16 * 1024)
-        var total = 0L
-        FileOutputStream(targetFile).use { fos ->
-            while (true) {
-                val read = inputStream.read(buf)
-                if (read == -1) break
-                total += read
-                if (total > maxBytes) {
-                    throw IllegalArgumentException("Файл EPUB слишком большой (превышен лимит размера)")
-                }
-                fos.write(buf, 0, read)
-            }
-            fos.flush()
-        }
-    }
-
     private fun buildEntryIndex(zipFile: ZipFile): Map<String, ZipEntry> {
         val index = mutableMapOf<String, ZipEntry>()
         val entries = zipFile.entries()
@@ -239,23 +222,15 @@ object EpubParser {
             val remainingBudget = maxTotalBytes - totalReadBytes
             val allowedBytes = minOf(maxEntryBytes, remainingBudget)
             if (allowedBytes <= 0L) {
-                throw IllegalArgumentException("Текстовое содержимое EPUB слишком большое (превышен лимит размера)")
+                throw com.voxareader.app.util.InputSizeLimitExceededException(
+                    maxTotalBytes,
+                    "Текстовое содержимое EPUB слишком большое (превышен лимит размера)",
+                )
             }
             zipFile.getInputStream(entry).use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(16 * 1024)
-                var entryRead = 0L
-                while (true) {
-                    val read = input.read(buf)
-                    if (read == -1) break
-                    entryRead += read
-                    if (entryRead > allowedBytes) {
-                        throw IllegalArgumentException("Глава или файл внутри EPUB превышает лимит размера")
-                    }
-                    out.write(buf, 0, read)
-                }
-                totalReadBytes += entryRead
-                return out.toByteArray()
+                val bytes = BoundedInputReader.readBytes(input, allowedBytes, "Глава внутри EPUB")
+                totalReadBytes += bytes.size
+                return bytes
             }
         }
     }

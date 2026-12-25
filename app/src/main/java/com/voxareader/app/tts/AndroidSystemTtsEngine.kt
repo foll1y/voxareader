@@ -49,7 +49,7 @@ class AndroidSystemTtsEngine(private val context: Context) : TtsEngine {
         outputFile: File,
     ): Result<File> = mutex.withLock {
         withContext(Dispatchers.IO) {
-            runCatching {
+            com.voxareader.app.util.runSuspendCatching {
                 val engine = ensureReady()
                 val locale = if (language == "en") Locale.US else Locale("ru", "RU")
                 withContext(Dispatchers.Main) {

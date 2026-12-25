@@ -34,6 +34,17 @@ interface TtsEngine {
     ): Result<File>
 }
 
+interface PriorityAwareTtsEngine : TtsEngine {
+    suspend fun synthesizeToFile(
+        text: String,
+        language: String,
+        voiceId: String,
+        outputFile: File,
+        priorityToken: PriorityToken,
+        onStateChanged: (SynthesisTaskState) -> Unit = {},
+    ): Result<File>
+}
+
 object VoiceCatalog {
     val edgeVoices = listOf(
         VoiceOption("ru-RU-SvetlanaNeural", "Светлана (жен., RU)", "ru", TtsEngineChoice.EDGE),

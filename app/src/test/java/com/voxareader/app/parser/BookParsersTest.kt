@@ -218,4 +218,21 @@ class BookParsersTest {
             maxUncompressedBytes = 1_024L,
         )
     }
+
+    @Test
+    fun txtParsesEmptyAndExactBoundaryInput() {
+        val emptyDoc = TxtParser.parse(ByteArrayInputStream(ByteArray(0)), "Empty", maxBytes = 64L)
+        assertEquals("Empty", emptyDoc.title)
+        assertEquals(1, emptyDoc.paragraphs.size)
+
+        val exactBytes = "a".repeat(64).toByteArray(Charsets.UTF_8)
+        val exactDoc = TxtParser.parse(ByteArrayInputStream(exactBytes), "Exact", maxBytes = 64L)
+        assertEquals(64, exactDoc.paragraphs.first().text.length)
+    }
+
+    @Test(expected = com.voxareader.app.util.InputSizeLimitExceededException::class)
+    fun txtRejectsInputAboveLimit() {
+        val oversized = "a".repeat(65).toByteArray(Charsets.UTF_8)
+        TxtParser.parse(ByteArrayInputStream(oversized), "Oversized", maxBytes = 64L)
+    }
 }

@@ -1,19 +1,20 @@
 package com.voxareader.app.parser
 
 import com.voxareader.app.data.db.SourceType
+import com.voxareader.app.util.BoundedInputReader
+import com.voxareader.app.util.InputSizeLimits
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 import org.jsoup.parser.Parser
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.nio.charset.Charset
 import java.util.zip.ZipInputStream
 
 object Fb2Parser {
 
-    internal const val MAX_INPUT_BYTES: Long = 80L * 1024L * 1024L
-    internal const val MAX_UNCOMPRESSED_BYTES: Long = 60L * 1024L * 1024L
+    internal const val MAX_INPUT_BYTES: Long = InputSizeLimits.FB2_MAX_INPUT_BYTES
+    internal const val MAX_UNCOMPRESSED_BYTES: Long = InputSizeLimits.FB2_MAX_UNCOMPRESSED_BYTES
 
     private val ENCODING_REGEX = Regex("encoding\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
 
@@ -26,7 +27,7 @@ object Fb2Parser {
         maxInputBytes: Long = MAX_INPUT_BYTES,
         maxUncompressedBytes: Long = MAX_UNCOMPRESSED_BYTES,
     ): ParsedDocument {
-        val rawBytes = readBounded(inputStream, maxInputBytes)
+        val rawBytes = BoundedInputReader.readBytes(inputStream, maxInputBytes, "Файл FB2")
         val xmlBytes = unwrapIfZip(rawBytes, maxUncompressedBytes)
         val xmlText = decodeXmlBytes(xmlBytes)
         val cleanedXml = stripBinaryBlocks(xmlText)
@@ -198,7 +199,7 @@ object Fb2Parser {
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory && entry.name.endsWith(".fb2", ignoreCase = true)) {
-                    return readBounded(zis, maxUncompressedBytes)
+                    return BoundedInputReader.readBytes(zis, maxUncompressedBytes, "Файл FB2 в архиве")
                 }
                 entry = zis.nextEntry
             }
@@ -207,27 +208,13 @@ object Fb2Parser {
         ZipInputStream(ByteArrayInputStream(bytes)).use { fallbackZis ->
             var fbEntry = fallbackZis.nextEntry
             while (fbEntry != null) {
-                if (!fbEntry.isDirectory) return readBounded(fallbackZis, maxUncompressedBytes)
+                if (!fbEntry.isDirectory) {
+                    return BoundedInputReader.readBytes(fallbackZis, maxUncompressedBytes, "Файл FB2 в архиве")
+                }
                 fbEntry = fallbackZis.nextEntry
             }
         }
         throw IllegalArgumentException("В архиве не найден файл FB2")
-    }
-
-    private fun readBounded(stream: InputStream, maxBytes: Long): ByteArray {
-        val out = ByteArrayOutputStream()
-        val buf = ByteArray(16 * 1024)
-        var total = 0L
-        while (true) {
-            val read = stream.read(buf)
-            if (read == -1) break
-            total += read
-            if (total > maxBytes) {
-                throw IllegalArgumentException("Файл FB2 слишком большой (превышен лимит размера)")
-            }
-            out.write(buf, 0, read)
-        }
-        return out.toByteArray()
     }
 
     internal fun decodeXmlBytes(bytes: ByteArray): String {

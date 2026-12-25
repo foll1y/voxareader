@@ -5,9 +5,12 @@ import android.graphics.Bitmap
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,8 +22,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Article
 import androidx.compose.material.icons.automirrored.rounded.TextSnippet
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,7 +59,8 @@ import com.voxareader.app.parser.WebArticleImporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
+
+private const val DEFAULT_SAFE_URL = "https://habr.com/ru/articles/"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -65,17 +73,27 @@ fun WebViewExtractorScreen(
 ) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val safeInitialUrl = remember(initialUrl) {
+        if (WebViewSecurityPolicy.isAllowedNavigationUrl(initialUrl)) initialUrl else DEFAULT_SAFE_URL
+    }
 
-    var urlBarText by remember { mutableStateOf(initialUrl) }
-    var currentUrl by remember { mutableStateOf(initialUrl) }
+    var urlBarText by remember { mutableStateOf(WebViewSecurityPolicy.sanitizeUrlForDisplay(safeInitialUrl)) }
+    var currentUrl by remember { mutableStateOf(safeInitialUrl) }
     var currentTitle by remember { mutableStateOf("") }
     var progress by remember { mutableIntStateOf(0) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var thirdPartyCookiesEnabled by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
         onDispose {
             webViewRef?.apply {
                 stopLoading()
+                loadUrl("about:blank")
+                clearHistory()
+                webChromeClient = null
+                webViewClient = WebViewClient()
+                removeAllViews()
                 destroy()
             }
             webViewRef = null
@@ -83,16 +101,38 @@ fun WebViewExtractorScreen(
     }
 
     fun navigateTo(raw: String) {
-        val normalized = WebArticleImporter.normalizeUrl(raw) ?: return
+        val normalized = WebArticleImporter.normalizeUrl(raw)
+        if (normalized == null || !WebViewSecurityPolicy.isAllowedNavigationUrl(normalized)) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Разрешены только http:// и https:// ссылки")
+            }
+            return
+        }
         currentUrl = normalized
-        urlBarText = normalized
+        urlBarText = WebViewSecurityPolicy.sanitizeUrlForDisplay(normalized)
         webViewRef?.loadUrl(normalized)
     }
 
-    fun decodeJsString(rawJsResult: String?): String {
-        if (rawJsResult.isNullOrBlank() || rawJsResult == "null") return ""
-        return runCatching { Json.decodeFromString<String>(rawJsResult) }
-            .getOrDefault(rawJsResult.trim('"'))
+    fun clearBrowsingData() {
+        val cm = CookieManager.getInstance()
+        cm.removeAllCookies(null)
+        cm.flush()
+        WebStorage.getInstance().deleteAllData()
+        webViewRef?.apply {
+            clearCache(true)
+            clearFormData()
+            clearHistory()
+        }
+        scope.launch {
+            snackbarHostState.showSnackbar("Cookies и данные браузера очищены")
+        }
+    }
+
+    fun setThirdPartyCookies(enabled: Boolean) {
+        thirdPartyCookiesEnabled = enabled
+        webViewRef?.let { wv ->
+            CookieManager.getInstance().setAcceptThirdPartyCookies(wv, enabled)
+        }
     }
 
     fun extractFullArticle() {
@@ -126,8 +166,8 @@ fun WebViewExtractorScreen(
 
     fun extractSelection() {
         val wv = webViewRef ?: return
-        wv.evaluateJavascript("(function(){return window.getSelection ? window.getSelection().toString() : '';})()") { jsSel ->
-            val selection = decodeJsString(jsSel).trim()
+        wv.evaluateJavascript(WebViewPageExtractor.EXTRACT_SELECTION_JS) { jsSel ->
+            val selection = WebViewPageExtractor.decodeSelection(jsSel).trim()
             if (selection.isBlank()) {
                 scope.launch {
                     snackbarHostState.showSnackbar("Сначала выделите нужный фрагмент текста на странице")
@@ -171,6 +211,36 @@ fun WebViewExtractorScreen(
                 actions = {
                     IconButton(onClick = { webViewRef?.reload() }) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
+                    }
+                    Box {
+                        IconButton(onClick = { showMenu = true }) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "Меню")
+                        }
+                        DropdownMenu(
+                            expanded = showMenu,
+                            onDismissRequest = { showMenu = false },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Сторонние cookies") },
+                                trailingIcon = {
+                                    Checkbox(
+                                        checked = thirdPartyCookiesEnabled,
+                                        onCheckedChange = null,
+                                    )
+                                },
+                                onClick = {
+                                    setThirdPartyCookies(!thirdPartyCookiesEnabled)
+                                    showMenu = false
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Очистить cookies и данные сайта") },
+                                onClick = {
+                                    showMenu = false
+                                    clearBrowsingData()
+                                },
+                            )
+                        }
                     }
                 },
             )
@@ -217,18 +287,7 @@ fun WebViewExtractorScreen(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     WebView(ctx).apply {
-                        val cm = CookieManager.getInstance()
-                        cm.setAcceptCookie(true)
-                        cm.setAcceptThirdPartyCookies(this, true)
-
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.loadsImagesAutomatically = true
-                        settings.useWideViewPort = true
-                        settings.loadWithOverviewMode = true
-                        settings.setSupportZoom(true)
-                        settings.builtInZoomControls = true
-                        settings.displayZoomControls = false
+                        applyHardenedWebViewSettings(this, allowThirdPartyCookies = false)
 
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -243,29 +302,66 @@ fun WebViewExtractorScreen(
                             override fun shouldOverrideUrlLoading(
                                 view: WebView?,
                                 request: WebResourceRequest?,
-                            ): Boolean = false
+                            ): Boolean {
+                                val target = request?.url?.toString()
+                                if (WebViewSecurityPolicy.isAllowedNavigationUrl(target)) {
+                                    return false
+                                }
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("Переход по небезопасной или внешней ссылке заблокирован")
+                                }
+                                return true
+                            }
 
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 if (!url.isNullOrBlank()) {
                                     currentUrl = url
-                                    urlBarText = url
+                                    urlBarText = WebViewSecurityPolicy.sanitizeUrlForDisplay(url)
                                 }
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 if (!url.isNullOrBlank()) {
                                     currentUrl = url
-                                    urlBarText = url
+                                    urlBarText = WebViewSecurityPolicy.sanitizeUrlForDisplay(url)
                                 }
                                 view?.title?.let { if (it.isNotBlank()) currentTitle = it }
                                 CookieManager.getInstance().flush()
                             }
                         }
-                        loadUrl(initialUrl)
+                        loadUrl(safeInitialUrl)
                         webViewRef = this
                     }
                 },
             )
         }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+internal fun applyHardenedWebViewSettings(
+    webView: WebView,
+    allowThirdPartyCookies: Boolean = false,
+) {
+    val cm = CookieManager.getInstance()
+    cm.setAcceptCookie(true)
+    cm.setAcceptThirdPartyCookies(webView, allowThirdPartyCookies)
+
+    webView.settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        allowFileAccess = false
+        allowContentAccess = false
+        javaScriptCanOpenWindowsAutomatically = false
+        setSupportMultipleWindows(false)
+        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        safeBrowsingEnabled = true
+        setGeolocationEnabled(false)
+        loadsImagesAutomatically = true
+        useWideViewPort = true
+        loadWithOverviewMode = true
+        setSupportZoom(true)
+        builtInZoomControls = true
+        displayZoomControls = false
     }
 }

@@ -1,6 +1,8 @@
 package com.voxareader.app.parser
 
 import com.voxareader.app.data.db.SourceType
+import com.voxareader.app.util.BoundedInputReader
+import com.voxareader.app.util.InputSizeLimits
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
@@ -15,15 +17,17 @@ object TxtParser {
 
     private const val FALLBACK_CHUNK_SIZE = 150
 
-    fun parse(inputStream: InputStream, fallbackTitle: String = "Текстовый документ"): ParsedDocument {
-        val bytes = inputStream.readBytes()
-        val decoded = decodeBytes(bytes)
-        val normalizedText = decoded.replace("\r\n", "\n").replace('\r', '\n')
+    fun parse(inputStream: InputStream, fallbackTitle: String = "Текстовый документ"): ParsedDocument =
+        parse(inputStream, fallbackTitle, InputSizeLimits.TXT_MAX_BYTES)
 
-        val rawParagraphs = normalizedText
-            .split(Regex("\n+"))
-            .map { ArticleExtractor.normalizeWhitespace(it) }
-            .filter { it.isNotEmpty() }
+    internal fun parse(
+        inputStream: InputStream,
+        fallbackTitle: String = "Текстовый документ",
+        maxBytes: Long = InputSizeLimits.TXT_MAX_BYTES,
+    ): ParsedDocument {
+        val bytes = BoundedInputReader.readBytes(inputStream, maxBytes, "Файл TXT")
+        val decoded = decodeBytes(bytes)
+        val rawParagraphs = extractNormalizedParagraphs(decoded)
 
         if (rawParagraphs.isEmpty()) {
             return ParsedDocument(
@@ -86,6 +90,43 @@ object TxtParser {
             chapters = chapters,
             paragraphs = paragraphs,
         )
+    }
+
+    /**
+     * Single-pass paragraph scanner handling LF, CR, and CRLF without allocating
+     * duplicate full-document String copies or regex split arrays.
+     */
+    private fun extractNormalizedParagraphs(text: String): List<String> {
+        val result = mutableListOf<String>()
+        val len = text.length
+        var start = 0
+        var i = 0
+        while (i < len) {
+            val ch = text[i]
+            if (ch == '\n' || ch == '\r') {
+                if (i > start) {
+                    val normalized = ArticleExtractor.normalizeWhitespace(text.substring(start, i))
+                    if (normalized.isNotEmpty()) {
+                        result.add(normalized)
+                    }
+                }
+                if (ch == '\r' && i + 1 < len && text[i + 1] == '\n') {
+                    i += 2
+                } else {
+                    i += 1
+                }
+                start = i
+            } else {
+                i++
+            }
+        }
+        if (len > start) {
+            val normalized = ArticleExtractor.normalizeWhitespace(text.substring(start, len))
+            if (normalized.isNotEmpty()) {
+                result.add(normalized)
+            }
+        }
+        return result
     }
 
     internal fun decodeBytes(bytes: ByteArray): String {

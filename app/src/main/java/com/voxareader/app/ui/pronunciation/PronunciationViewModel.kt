@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -37,6 +38,7 @@ class PronunciationViewModel(
     private val deleteRuleById: suspend (Long) -> Unit,
     private val onRulesChanged: () -> Unit,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val computeDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
 
     private val previewInputFlow = MutableStateFlow(DEFAULT_PREVIEW_INPUT)
@@ -52,11 +54,13 @@ class PronunciationViewModel(
             previewInput = previewInput,
             previewOutput = TextPreprocessor.applyRules(previewInput, rules),
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000L),
-        initialValue = PronunciationUiState(),
-    )
+    }
+        .flowOn(computeDispatcher)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = PronunciationUiState(),
+        )
 
     fun setPreviewInput(input: String) {
         previewInputFlow.value = input
@@ -111,7 +115,11 @@ class PronunciationViewModel(
         isRegex: Boolean,
     ) {
         val trimmedPattern = pattern.trim()
-        if (trimmedPattern.isEmpty()) return
+        val validation = TextPreprocessor.validateRule(trimmedPattern, replacement, isRegex)
+        if (validation is TextPreprocessor.RuleValidationResult.Invalid) {
+            _events.tryEmit(validation.reason)
+            return
+        }
         viewModelScope.launch {
             withContext(ioDispatcher) {
                 val entity = (existing ?: PronunciationRuleEntity(

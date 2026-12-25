@@ -7,7 +7,11 @@ import com.k2fsa.sherpa.onnx.OfflineTtsModelConfig
 import com.k2fsa.sherpa.onnx.OfflineTtsSupertonicModelConfig
 import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.parser.TextChunker
+import com.voxareader.app.util.AtomicFileWriter
+import com.voxareader.app.util.runSuspendCatching
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -15,7 +19,7 @@ import java.io.IOException
 class SupertonicOfflineTtsEngine(
     private val modelManager: SupertonicModelManager,
     private val numStepsProvider: suspend () -> Int = { 5 },
-) : TtsEngine {
+) : PriorityAwareTtsEngine {
 
     override val engineType: TtsEngineChoice = TtsEngineChoice.SUPERTONIC_OFFLINE
     override val fileExtension: String = "wav"
@@ -71,9 +75,30 @@ class SupertonicOfflineTtsEngine(
         voiceId: String,
         outputFile: File,
         priority: SynthesisPriority = SynthesisPriority.HIGH,
-    ): Result<File> = gate.withPermit(priority) {
+    ): Result<File> = synthesizeToFile(
+        text = text,
+        language = language,
+        voiceId = voiceId,
+        outputFile = outputFile,
+        priorityToken = PriorityToken(priority),
+        onStateChanged = {},
+    )
+
+    override suspend fun synthesizeToFile(
+        text: String,
+        language: String,
+        voiceId: String,
+        outputFile: File,
+        priorityToken: PriorityToken,
+        onStateChanged: (SynthesisTaskState) -> Unit,
+    ): Result<File> = gate.withPermit(
+        priorityToken = priorityToken,
+        onWaiting = { onStateChanged(SynthesisTaskState.WaitingForPermit) },
+        onAcquired = { onStateChanged(SynthesisTaskState.Running) },
+    ) {
         withContext(Dispatchers.IO) {
-            runCatching {
+            runSuspendCatching {
+                currentCoroutineContext().ensureActive()
                 if (generationsSinceLoad >= RECYCLE_AFTER_GENERATIONS && offlineTts != null) {
                     offlineTts?.free()
                     offlineTts = null
@@ -95,10 +120,11 @@ class SupertonicOfflineTtsEngine(
                     extra = mapOf("lang" to lang),
                 )
 
-                com.voxareader.app.util.AtomicFileWriter.writeAtomically(outputFile) { tempFile ->
+                AtomicFileWriter.writeAtomically(outputFile) { tempFile ->
                     var writer: WavWriter.StreamingWavFileWriter? = null
                     try {
                         for ((idx, chunk) in chunks.withIndex()) {
+                            currentCoroutineContext().ensureActive()
                             val audio = engine.generateWithConfig(text = chunk, config = genConfig)
                             if (audio.samples.isEmpty()) {
                                 throw IOException("Supertonic 3 вернул пустое аудио")
@@ -121,12 +147,17 @@ class SupertonicOfflineTtsEngine(
                             }
                             activeWriter.writeSamples(downsampled)
                         }
+                        currentCoroutineContext().ensureActive()
                         val finalWriter = writer ?: throw IOException("Supertonic 3 не сгенерировал аудио")
                         finalWriter.finish()
                         writer = null
                         generationsSinceLoad++
                     } catch (e: Throwable) {
-                        runCatching { writer?.close() }
+                        try {
+                            writer?.close()
+                        } catch (_: Exception) {
+                            // Best-effort close on failure or cancellation
+                        }
                         throw e
                     }
                 }
