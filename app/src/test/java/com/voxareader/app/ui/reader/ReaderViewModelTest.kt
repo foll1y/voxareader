@@ -216,4 +216,59 @@ class ReaderViewModelTest {
         vm.toggleDownloadAudio()
         assertEquals(10L to null, downloads.last())
     }
+
+    @Test
+    fun explicitPlayFromAndTogglePlayPausePreserveActiveParagraphSync() = runTest(testDispatcher) {
+        val plays = mutableListOf<Pair<Long, Int>>()
+        val toggles = mutableListOf<Pair<Long, Int>>()
+        val playback = MutableStateFlow(PlaybackUiState(documentId = 99L, paragraphIndex = 0))
+
+        val vm = ReaderViewModel(
+            documentId = 7L,
+            documentFlow = MutableStateFlow(
+                DocumentEntity(id = 7L, title = "Doc", sourceType = SourceType.BOOK_TXT, currentParagraphIndex = 2),
+            ),
+            chaptersFlow = MutableStateFlow(emptyList()),
+            paragraphsFlow = MutableStateFlow(
+                (0..4).map { ParagraphEntity(documentId = 7L, paragraphIndex = it, chapterIndex = 0, text = "P$it") },
+            ),
+            bookmarksFlow = MutableStateFlow(emptyList()),
+            settingsFlow = MutableStateFlow(AppSettings()),
+            playbackStateFlow = playback,
+            downloadStateFlow = MutableStateFlow(AudioDownloadState()),
+            touchLastOpenedAction = {},
+            insertBookmarkAction = {},
+            deleteBookmarkAtPositionAction = { _, _ -> },
+            deleteBookmarkByIdAction = {},
+            playDocumentAction = { id, idx -> plays.add(id to idx) },
+            togglePlayPauseAction = { id, idx -> toggles.add(id to idx) },
+            previousParagraphAction = {},
+            nextParagraphAction = {},
+            setSpeedAction = {},
+            setSleepTimerAction = {},
+            downloadRangeAction = { _, _ -> },
+            cancelDownloadAction = {},
+            clearDownloadMessageAction = {},
+            ioDispatcher = testDispatcher,
+        )
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.uiState.collect {} }
+        advanceUntilIdle()
+
+        // Explicit start from chosen paragraph
+        vm.playFrom(4)
+        assertEquals(listOf(7L to 4), plays)
+
+        // Inactive doc: Play/Pause starts from saved paragraph index
+        vm.togglePlayPause()
+        assertEquals(listOf(7L to 4, 7L to 2), plays)
+        assertTrue(toggles.isEmpty())
+
+        // Active doc: Play/Pause delegates toggle and tracks synced paragraph index
+        playback.value = PlaybackUiState(documentId = 7L, paragraphIndex = 3, isPlaying = true)
+        advanceUntilIdle()
+        assertEquals(3, vm.uiState.value.activeParagraphIndex)
+
+        vm.togglePlayPause()
+        assertEquals(listOf(7L to 3), toggles)
+    }
 }

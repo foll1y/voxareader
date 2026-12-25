@@ -14,6 +14,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -316,7 +317,10 @@ fun ReaderScreen(
                                 }
                             }
                             .combinedClickable(
-                                onClick = { startFrom(paragraph.paragraphIndex) },
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onLongClickLabel = "Действия с абзацем",
+                                onClick = {},
                                 onLongClick = { paragraphForAction = paragraph },
                             )
                             .padding(start = 13.dp, end = 10.dp),
@@ -490,6 +494,10 @@ fun ReaderScreen(
         ParagraphActionDialog(
             paragraph = p,
             onDismiss = { paragraphForAction = null },
+            onPlayFromHere = {
+                paragraphForAction = null
+                startFrom(p.paragraphIndex)
+            },
             onCopyText = { text ->
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("VoxaReader", text))
