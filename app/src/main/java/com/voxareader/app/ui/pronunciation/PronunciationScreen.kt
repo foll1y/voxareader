@@ -18,12 +18,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -96,7 +96,7 @@ fun PronunciationScreen(
                 actions = {
                     IconButton(onClick = { showBulkDialog = true }) {
                         Icon(
-                            Icons.Rounded.PlaylistAdd,
+                            Icons.AutoMirrored.Rounded.PlaylistAdd,
                             contentDescription = "Добавить списком",
                         )
                     }
@@ -189,7 +189,7 @@ fun PronunciationScreen(
                     )
                     Spacer(Modifier.height(12.dp))
                     OutlinedButton(onClick = { showBulkDialog = true }) {
-                        Icon(Icons.Rounded.PlaylistAdd, contentDescription = null)
+                        Icon(Icons.AutoMirrored.Rounded.PlaylistAdd, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text("Добавить списком (текст / ИИ)")
                     }
