@@ -1,0 +1,126 @@
+package com.voxareader.app.data.prefs
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "voxareader_settings")
+
+enum class TtsEngineChoice(val displayName: String) {
+    EDGE("Microsoft Edge Neural"),
+    GOOGLE_CLOUD("Google Cloud TTS"),
+    SUPERTONIC_OFFLINE("Supertonic 3 (офлайн)"),
+    SYSTEM_ANDROID("Системный TTS Android"),
+}
+
+enum class ThemeMode(val displayName: String) {
+    SYSTEM("Системная"),
+    DARK("Тёмная"),
+    LIGHT("Светлая"),
+}
+
+data class AppSettings(
+    val ttsEngine: TtsEngineChoice = TtsEngineChoice.EDGE,
+    val edgeVoiceId: String = "ru-RU-DmitryNeural",
+    val googleApiKey: String = "",
+    val googleVoiceId: String = "ru-RU-Chirp3-HD-Charon",
+    val supertonicSpeakerId: Int = 0,
+    val supertonicSteps: Int = 5,
+    val autoOfflineFallback: Boolean = true,
+    val playbackSpeed: Float = 1.0f,
+    val prefetchCount: Int = 2,
+    val readerFontSizeSp: Int = 18,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+)
+
+class SettingsRepository(private val context: Context) {
+
+    private object Keys {
+        val TTS_ENGINE = stringPreferencesKey("tts_engine")
+        val EDGE_VOICE_ID = stringPreferencesKey("edge_voice_id")
+        val GOOGLE_API_KEY = stringPreferencesKey("google_api_key")
+        val GOOGLE_VOICE_ID = stringPreferencesKey("google_voice_id")
+        val SUPERTONIC_SPEAKER_ID = intPreferencesKey("supertonic_speaker_id")
+        val SUPERTONIC_STEPS = intPreferencesKey("supertonic_steps")
+        val AUTO_OFFLINE_FALLBACK = booleanPreferencesKey("auto_offline_fallback")
+        val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
+        val PREFETCH_COUNT = intPreferencesKey("prefetch_count")
+        val READER_FONT_SIZE_SP = intPreferencesKey("reader_font_size_sp")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+    }
+
+    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+        AppSettings(
+            ttsEngine = prefs[Keys.TTS_ENGINE]
+                ?.let { runCatching { TtsEngineChoice.valueOf(it) }.getOrNull() }
+                ?: TtsEngineChoice.EDGE,
+            edgeVoiceId = prefs[Keys.EDGE_VOICE_ID] ?: "ru-RU-DmitryNeural",
+            googleApiKey = prefs[Keys.GOOGLE_API_KEY] ?: "",
+            googleVoiceId = prefs[Keys.GOOGLE_VOICE_ID] ?: "ru-RU-Chirp3-HD-Charon",
+            supertonicSpeakerId = (prefs[Keys.SUPERTONIC_SPEAKER_ID] ?: 0).coerceIn(0, 9),
+            supertonicSteps = (prefs[Keys.SUPERTONIC_STEPS] ?: 5).coerceIn(4, 10),
+            autoOfflineFallback = prefs[Keys.AUTO_OFFLINE_FALLBACK] ?: true,
+            playbackSpeed = (prefs[Keys.PLAYBACK_SPEED] ?: 1.0f).coerceIn(0.6f, 2.5f),
+            prefetchCount = (prefs[Keys.PREFETCH_COUNT] ?: 2).coerceIn(1, 5),
+            readerFontSizeSp = (prefs[Keys.READER_FONT_SIZE_SP] ?: 18).coerceIn(13, 28),
+            themeMode = prefs[Keys.THEME_MODE]
+                ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+                ?: ThemeMode.SYSTEM,
+        )
+    }
+
+    suspend fun currentSettings(): AppSettings = settingsFlow.first()
+
+    suspend fun setTtsEngine(engine: TtsEngineChoice) {
+        context.dataStore.edit { it[Keys.TTS_ENGINE] = engine.name }
+    }
+
+    suspend fun setEdgeVoiceId(voiceId: String) {
+        context.dataStore.edit { it[Keys.EDGE_VOICE_ID] = voiceId }
+    }
+
+    suspend fun setGoogleApiKey(apiKey: String) {
+        context.dataStore.edit { it[Keys.GOOGLE_API_KEY] = apiKey.trim() }
+    }
+
+    suspend fun setGoogleVoiceId(voiceId: String) {
+        context.dataStore.edit { it[Keys.GOOGLE_VOICE_ID] = voiceId }
+    }
+
+    suspend fun setSupertonicSpeakerId(speakerId: Int) {
+        context.dataStore.edit { it[Keys.SUPERTONIC_SPEAKER_ID] = speakerId.coerceIn(0, 9) }
+    }
+
+    suspend fun setSupertonicSteps(steps: Int) {
+        context.dataStore.edit { it[Keys.SUPERTONIC_STEPS] = steps.coerceIn(4, 10) }
+    }
+
+    suspend fun setAutoOfflineFallback(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_OFFLINE_FALLBACK] = enabled }
+    }
+
+    suspend fun setPlaybackSpeed(speed: Float) {
+        context.dataStore.edit { it[Keys.PLAYBACK_SPEED] = speed.coerceIn(0.6f, 2.5f) }
+    }
+
+    suspend fun setPrefetchCount(count: Int) {
+        context.dataStore.edit { it[Keys.PREFETCH_COUNT] = count.coerceIn(1, 5) }
+    }
+
+    suspend fun setReaderFontSizeSp(sizeSp: Int) {
+        context.dataStore.edit { it[Keys.READER_FONT_SIZE_SP] = sizeSp.coerceIn(13, 28) }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+}

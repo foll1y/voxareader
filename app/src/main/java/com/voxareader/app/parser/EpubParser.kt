@@ -1,0 +1,226 @@
+package com.voxareader.app.parser
+
+import com.voxareader.app.data.db.SourceType
+import org.jsoup.Jsoup
+import org.jsoup.parser.Parser
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.net.URLDecoder
+import java.util.zip.ZipInputStream
+
+object EpubParser {
+
+    fun parse(inputStream: InputStream, fallbackTitle: String = "Книга EPUB"): ParsedDocument {
+        val entries = readZipEntries(inputStream)
+        val containerXml = entries["meta-inf/container.xml"]
+            ?: throw IllegalArgumentException("Некорректный EPUB: отсутствует META-INF/container.xml")
+
+        val containerDoc = Jsoup.parse(containerXml.toString(Charsets.UTF_8), "", Parser.xmlParser())
+        val opfPath = containerDoc.selectFirst("rootfile")?.attr("full-path")?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalArgumentException("Некорректный EPUB: не найден путь к OPF")
+
+        val opfBytes = findEntry(entries, opfPath)
+            ?: throw IllegalArgumentException("Некорректный EPUB: отсутствует $opfPath")
+        val opfDir = opfPath.substringBeforeLast('/', missingDelimiterValue = "")
+        val opfDoc = Jsoup.parse(opfBytes.toString(Charsets.UTF_8), "", Parser.xmlParser())
+
+        val title = opfDoc.selectFirst("metadata > title, dc|title, title")?.text()
+            ?.let { ArticleExtractor.normalizeWhitespace(it) }
+            ?.takeIf { it.isNotEmpty() }
+            ?: fallbackTitle
+        val author = opfDoc.select("metadata > creator, dc|creator, creator")
+            .map { ArticleExtractor.normalizeWhitespace(it.text()) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(", ")
+
+        val manifestById = mutableMapOf<String, ManifestItem>()
+        for (item in opfDoc.select("manifest > item")) {
+            val id = item.attr("id")
+            val href = item.attr("href")
+            val mediaType = item.attr("media-type")
+            val properties = item.attr("properties")
+            if (id.isNotEmpty() && href.isNotEmpty()) {
+                manifestById[id] = ManifestItem(
+                    href = resolvePath(opfDir, href),
+                    mediaType = mediaType,
+                    properties = properties,
+                )
+            }
+        }
+
+        val tocTitles = extractTocTitles(entries, opfDoc, manifestById, opfDir)
+        val spineIds = opfDoc.select("spine > itemref").mapNotNull { it.attr("idref").takeIf(String::isNotBlank) }
+
+        val chapters = mutableListOf<ParsedChapter>()
+        val paragraphs = mutableListOf<ParsedParagraph>()
+
+        for (idRef in spineIds) {
+            val item = manifestById[idRef] ?: continue
+            if (item.properties.contains("nav")) continue
+            val contentBytes = findEntry(entries, item.href) ?: continue
+            val html = contentBytes.toString(Charsets.UTF_8)
+            val doc = Jsoup.parse(html)
+            doc.select("script, style, noscript, svg").remove()
+
+            val blocks = extractXhtmlBlocks(doc)
+            if (blocks.isEmpty()) continue
+
+            val chapterIdx = chapters.size
+            val startIdx = paragraphs.size
+            val headingFromDoc = blocks.firstOrNull { it.second }?.first
+            val tocKey = normalizeKey(item.href)
+            val chapterTitle = tocTitles[tocKey]
+                ?: headingFromDoc?.take(120)
+                ?: "Глава ${chapterIdx + 1}"
+
+            for ((text, isHeading) in blocks) {
+                paragraphs.add(
+                    ParsedParagraph(
+                        paragraphIndex = paragraphs.size,
+                        chapterIndex = chapterIdx,
+                        text = text,
+                        isHeading = isHeading,
+                    ),
+                )
+            }
+            chapters.add(
+                ParsedChapter(
+                    chapterIndex = chapterIdx,
+                    title = chapterTitle,
+                    startParagraphIndex = startIdx,
+                    endParagraphIndex = paragraphs.lastIndex,
+                ),
+            )
+        }
+
+        if (paragraphs.isEmpty()) {
+            paragraphs.add(ParsedParagraph(0, 0, title, isHeading = true))
+            chapters.add(ParsedChapter(0, title, 0, 0))
+        }
+
+        val sample = paragraphs.take(20).joinToString(" ") { it.text }
+        return ParsedDocument(
+            title = title,
+            author = author,
+            sourceType = SourceType.BOOK_EPUB,
+            sourceUrl = null,
+            language = LanguageDetector.detect(sample),
+            chapters = chapters,
+            paragraphs = paragraphs,
+        )
+    }
+
+    private fun extractXhtmlBlocks(doc: org.jsoup.nodes.Document): List<Pair<String, Boolean>> {
+        val body = doc.body() ?: return emptyList()
+        val blocks = mutableListOf<Pair<String, Boolean>>()
+        val elements = body.select("h1, h2, h3, h4, p, li, blockquote")
+        for (el in elements) {
+            if (el.tagName() == "p" && el.parents().any { it.tagName() == "li" || it.tagName() == "blockquote" }) {
+                continue
+            }
+            val isHeading = el.tagName() in setOf("h1", "h2", "h3", "h4")
+            val text = ArticleExtractor.normalizeWhitespace(el.text())
+            if (text.isEmpty()) continue
+            blocks.add(text to isHeading)
+        }
+        if (blocks.isEmpty()) {
+            val fallback = ArticleExtractor.normalizeWhitespace(body.text())
+            if (fallback.isNotEmpty()) {
+                blocks.add(fallback to false)
+            }
+        }
+        return blocks
+    }
+
+    private fun extractTocTitles(
+        entries: Map<String, ByteArray>,
+        opfDoc: org.jsoup.nodes.Document,
+        manifestById: Map<String, ManifestItem>,
+        opfDir: String,
+    ): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+
+        // Try EPUB 3 nav document first
+        val navItem = manifestById.values.firstOrNull { it.properties.contains("nav") }
+        if (navItem != null) {
+            val navBytes = findEntry(entries, navItem.href)
+            if (navBytes != null) {
+                val navDir = navItem.href.substringBeforeLast('/', missingDelimiterValue = "")
+                val navDoc = Jsoup.parse(navBytes.toString(Charsets.UTF_8))
+                for (link in navDoc.select("nav a[href]")) {
+                    val href = link.attr("href").substringBefore('#')
+                    val label = ArticleExtractor.normalizeWhitespace(link.text())
+                    if (href.isNotEmpty() && label.isNotEmpty()) {
+                        result.putIfAbsent(normalizeKey(resolvePath(navDir, href)), label)
+                    }
+                }
+            }
+        }
+
+        // Try EPUB 2 NCX
+        val ncxId = opfDoc.selectFirst("spine")?.attr("toc").orEmpty()
+        val ncxItem = manifestById[ncxId]
+            ?: manifestById.values.firstOrNull { it.mediaType.equals("application/x-dtbncx+xml", ignoreCase = true) }
+        if (ncxItem != null) {
+            val ncxBytes = findEntry(entries, ncxItem.href)
+            if (ncxBytes != null) {
+                val ncxDir = ncxItem.href.substringBeforeLast('/', missingDelimiterValue = "")
+                val ncxDoc = Jsoup.parse(ncxBytes.toString(Charsets.UTF_8), "", Parser.xmlParser())
+                for (navPoint in ncxDoc.select("navPoint")) {
+                    val label = navPoint.selectFirst("navLabel > text")?.text()
+                        ?.let { ArticleExtractor.normalizeWhitespace(it) }.orEmpty()
+                    val src = navPoint.selectFirst("content")?.attr("src")?.substringBefore('#').orEmpty()
+                    if (label.isNotEmpty() && src.isNotEmpty()) {
+                        result.putIfAbsent(normalizeKey(resolvePath(ncxDir, src)), label)
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    private fun readZipEntries(inputStream: InputStream): Map<String, ByteArray> {
+        val map = mutableMapOf<String, ByteArray>()
+        ZipInputStream(ByteArrayInputStream(inputStream.readBytes())).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val key = normalizeKey(entry.name)
+                    map[key] = zis.readBytes()
+                }
+                entry = zis.nextEntry
+            }
+        }
+        return map
+    }
+
+    private fun findEntry(entries: Map<String, ByteArray>, path: String): ByteArray? {
+        val key = normalizeKey(path)
+        return entries[key]
+    }
+
+    private fun resolvePath(baseDir: String, relative: String): String {
+        val decoded = runCatching { URLDecoder.decode(relative, "UTF-8") }.getOrDefault(relative)
+        val raw = if (baseDir.isEmpty()) decoded else "$baseDir/$decoded"
+        val parts = mutableListOf<String>()
+        for (part in raw.split('/')) {
+            when (part) {
+                "", "." -> Unit
+                ".." -> if (parts.isNotEmpty()) parts.removeAt(parts.lastIndex)
+                else -> parts.add(part)
+            }
+        }
+        return parts.joinToString("/")
+    }
+
+    private fun normalizeKey(path: String): String =
+        path.replace('\\', '/').trimStart('/').lowercase()
+
+    private data class ManifestItem(
+        val href: String,
+        val mediaType: String,
+        val properties: String,
+    )
+}

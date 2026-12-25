@@ -1,0 +1,128 @@
+package com.voxareader.app
+
+import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.voxareader.app.data.db.ChapterEntity
+import com.voxareader.app.data.db.DocumentEntity
+import com.voxareader.app.data.db.ParagraphEntity
+import com.voxareader.app.data.db.VoxaDatabase
+import com.voxareader.app.data.prefs.SettingsRepository
+import com.voxareader.app.parser.ParsedDocument
+import com.voxareader.app.parser.WebArticleImporter
+import com.voxareader.app.playback.AudioDownloadManager
+import com.voxareader.app.playback.PlaybackController
+import com.voxareader.app.tts.AndroidSystemTtsEngine
+import com.voxareader.app.tts.AudioCacheManager
+import com.voxareader.app.tts.EdgeTtsEngine
+import com.voxareader.app.tts.GoogleCloudTtsEngine
+import com.voxareader.app.tts.TtsOrchestrator
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.File
+
+class VoxaReaderApp : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    lateinit var database: VoxaDatabase
+        private set
+    lateinit var settingsRepository: SettingsRepository
+        private set
+    lateinit var audioCacheManager: AudioCacheManager
+        private set
+    lateinit var webArticleImporter: WebArticleImporter
+        private set
+    lateinit var edgeTtsEngine: EdgeTtsEngine
+        private set
+    lateinit var googleCloudTtsEngine: GoogleCloudTtsEngine
+        private set
+    lateinit var systemTtsEngine: AndroidSystemTtsEngine
+        private set
+    lateinit var ttsOrchestrator: TtsOrchestrator
+        private set
+    lateinit var playbackController: PlaybackController
+        private set
+    lateinit var audioDownloadManager: AudioDownloadManager
+        private set
+
+    @Volatile
+    private var cachedGoogleApiKey: String = ""
+
+    override fun onCreate() {
+        super.onCreate()
+        database = VoxaDatabase.getInstance(this)
+        settingsRepository = SettingsRepository(this)
+        audioCacheManager = AudioCacheManager(File(filesDir, "audio_cache"))
+        webArticleImporter = WebArticleImporter()
+
+        appScope.launch {
+            settingsRepository.settingsFlow.collect { s ->
+                cachedGoogleApiKey = s.googleApiKey
+            }
+        }
+
+        edgeTtsEngine = EdgeTtsEngine()
+        googleCloudTtsEngine = GoogleCloudTtsEngine(apiKeyProvider = { cachedGoogleApiKey })
+        systemTtsEngine = AndroidSystemTtsEngine(this)
+
+        ttsOrchestrator = TtsOrchestrator(
+            cacheManager = audioCacheManager,
+            edgeEngine = edgeTtsEngine,
+            googleEngine = googleCloudTtsEngine,
+            systemEngine = systemTtsEngine,
+            supertonicEngine = null,
+            isNetworkAvailable = ::isNetworkConnected,
+            isSupertonicReady = { false },
+            settingsProvider = { settingsRepository.currentSettings() },
+            rulesProvider = { database.pronunciationRuleDao().getEnabledRules() },
+        )
+
+        playbackController = PlaybackController(this)
+        audioDownloadManager = AudioDownloadManager(
+            documentDao = database.documentDao(),
+            cacheManager = audioCacheManager,
+            ttsOrchestrator = ttsOrchestrator,
+        )
+    }
+
+    suspend fun saveParsedDocument(parsed: ParsedDocument): Long {
+        val doc = DocumentEntity(
+            title = parsed.title,
+            author = parsed.author,
+            sourceType = parsed.sourceType,
+            sourceUrl = parsed.sourceUrl,
+            language = parsed.language,
+            totalParagraphs = parsed.paragraphs.size,
+        )
+        val chapters = parsed.chapters.map {
+            ChapterEntity(
+                documentId = 0L,
+                chapterIndex = it.chapterIndex,
+                title = it.title,
+                startParagraphIndex = it.startParagraphIndex,
+                endParagraphIndex = it.endParagraphIndex,
+            )
+        }
+        val paragraphs = parsed.paragraphs.map {
+            ParagraphEntity(
+                documentId = 0L,
+                paragraphIndex = it.paragraphIndex,
+                chapterIndex = it.chapterIndex,
+                text = it.text,
+                isHeading = it.isHeading,
+            )
+        }
+        return database.documentDao().insertFullDocument(doc, chapters, paragraphs)
+    }
+
+    fun isNetworkConnected(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+}

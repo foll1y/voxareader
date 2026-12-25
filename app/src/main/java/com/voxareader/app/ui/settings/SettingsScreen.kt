@@ -1,0 +1,281 @@
+package com.voxareader.app.ui.settings
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.voxareader.app.VoxaReaderApp
+import com.voxareader.app.data.prefs.AppSettings
+import com.voxareader.app.data.prefs.ThemeMode
+import com.voxareader.app.data.prefs.TtsEngineChoice
+import com.voxareader.app.tts.VoiceCatalog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    app: VoxaReaderApp,
+    onBack: () -> Unit,
+    onOpenPronunciation: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
+    val settings by app.settingsRepository.settingsFlow
+        .collectAsStateWithLifecycle(initialValue = AppSettings())
+
+    var googleKeyInput by remember(settings.googleApiKey) { mutableStateOf(settings.googleApiKey) }
+    var cacheBytes by remember { mutableLongStateOf(0L) }
+
+    fun refreshCacheSize() {
+        scope.launch {
+            cacheBytes = withContext(Dispatchers.IO) { app.audioCacheManager.totalSizeBytes() }
+        }
+    }
+
+    LaunchedEffect(Unit) { refreshCacheSize() }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад")
+                    }
+                },
+                title = { Text("Настройки") },
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            // Engine selector
+            SectionCard(title = "Движок озвучки") {
+                TtsEngineChoice.entries.forEach { engine ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                scope.launch { app.settingsRepository.setTtsEngine(engine) }
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = settings.ttsEngine == engine,
+                            onClick = { scope.launch { app.settingsRepository.setTtsEngine(engine) } },
+                        )
+                        Text(engine.displayName, style = MaterialTheme.typography.bodyLarge)
+                    }
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Автопереход в офлайн", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "При потере сети или ошибке облака переключаться на локальный движок",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.autoOfflineFallback,
+                        onCheckedChange = { scope.launch { app.settingsRepository.setAutoOfflineFallback(it) } },
+                    )
+                }
+            }
+
+            // Edge voices
+            SectionCard(title = "Голоса Microsoft Edge Neural (бесплатно)") {
+                VoiceCatalog.edgeVoices.forEach { voice ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { scope.launch { app.settingsRepository.setEdgeVoiceId(voice.id) } }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = settings.edgeVoiceId == voice.id,
+                            onClick = { scope.launch { app.settingsRepository.setEdgeVoiceId(voice.id) } },
+                        )
+                        Text(voice.label)
+                    }
+                }
+            }
+
+            // Google Cloud TTS
+            SectionCard(title = "Google Cloud TTS (свой API-ключ, опционально)") {
+                OutlinedTextField(
+                    value = googleKeyInput,
+                    onValueChange = { googleKeyInput = it },
+                    label = { Text("API-ключ Google Cloud") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedButton(onClick = {
+                    scope.launch {
+                        app.settingsRepository.setGoogleApiKey(googleKeyInput)
+                        snackbarHostState.showSnackbar("API-ключ сохранён локально")
+                    }
+                }) {
+                    Text("Сохранить ключ")
+                }
+                Spacer(Modifier.height(8.dp))
+                VoiceCatalog.googleVoices.forEach { voice ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { scope.launch { app.settingsRepository.setGoogleVoiceId(voice.id) } }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(
+                            selected = settings.googleVoiceId == voice.id,
+                            onClick = { scope.launch { app.settingsRepository.setGoogleVoiceId(voice.id) } },
+                        )
+                        Text(voice.label, style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+
+            // Dictionary
+            Card(modifier = Modifier.fillMaxWidth()) {
+                ListItem(
+                    headlineContent = { Text("Словарь произношения и ударений") },
+                    supportingContent = { Text("Замены аббревиатур и сложных слов перед озвучкой") },
+                    leadingContent = { Icon(Icons.Rounded.RecordVoiceOver, null) },
+                    trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null) },
+                    modifier = Modifier.clickable(onClick = onOpenPronunciation),
+                )
+            }
+
+            // Reader appearance
+            SectionCard(title = "Читалка и оформление") {
+                Text("Размер шрифта: ${settings.readerFontSizeSp} sp")
+                Slider(
+                    value = settings.readerFontSizeSp.toFloat(),
+                    onValueChange = { scope.launch { app.settingsRepository.setReaderFontSizeSp(it.toInt()) } },
+                    valueRange = 13f..28f,
+                    steps = 14,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text("Тема приложения", style = MaterialTheme.typography.bodyMedium)
+                Row(
+                    modifier = Modifier.padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ThemeMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.themeMode == mode,
+                            onClick = { scope.launch { app.settingsRepository.setThemeMode(mode) } },
+                            label = { Text(mode.displayName) },
+                        )
+                    }
+                }
+            }
+
+            // Cache
+            SectionCard(title = "Аудиокэш и бэкап") {
+                val mb = cacheBytes / (1024.0 * 1024.0)
+                Text("Занято аудиокэшем: %.1f МБ".format(mb))
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Android Auto Backup автоматически сохраняет библиотеку, позиции и закладки (аудиокэш и модели исключены, чтобы уложиться в лимит 25 МБ).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(onClick = {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            app.audioCacheManager.clearAll()
+                            app.database.documentDao().resetAllAudioCachedCounts()
+                        }
+                        refreshCacheSize()
+                        snackbarHostState.showSnackbar("Аудиокэш очищен")
+                    }
+                }) {
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null)
+                    Text("  Очистить аудиокэш")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(
+    title: String,
+    content: @Composable () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Spacer(Modifier.height(8.dp))
+            content()
+        }
+    }
+}

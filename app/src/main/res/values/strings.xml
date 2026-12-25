@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">VoxaReader</string>
+    <string name="share_label">Сохранить и озвучить в VoxaReader</string>
+    <string name="process_text_label">Озвучить в VoxaReader</string>
+    <string name="playback_channel_name">Воспроизведение</string>
+    <string name="playback_channel_description">Фоновое чтение статей и книг вслух</string>
+</resources>
