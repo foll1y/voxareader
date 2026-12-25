@@ -1,6 +1,7 @@
 package com.voxareader.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
@@ -20,6 +21,7 @@ import com.voxareader.app.tts.GoogleCloudTtsEngine
 import com.voxareader.app.tts.SupertonicModelManager
 import com.voxareader.app.tts.SupertonicOfflineTtsEngine
 import com.voxareader.app.tts.TtsOrchestrator
+import com.voxareader.app.util.CrashLogManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -63,6 +65,7 @@ class VoxaReaderApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLogManager.install(this)
         database = VoxaDatabase.getInstance(this)
         settingsRepository = SettingsRepository(this)
         audioCacheManager = AudioCacheManager(File(filesDir, "audio_cache"))
@@ -102,6 +105,18 @@ class VoxaReaderApp : Application() {
             cacheManager = audioCacheManager,
             ttsOrchestrator = ttsOrchestrator,
         )
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!::supertonicOfflineTtsEngine.isInitialized) return
+        val shouldUnload = level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && !playbackController.state.value.isPlaying)
+        if (shouldUnload) {
+            appScope.launch {
+                supertonicOfflineTtsEngine.releaseIfLowPriority()
+            }
+        }
     }
 
     suspend fun saveParsedDocument(parsed: ParsedDocument): Long {

@@ -8,8 +8,6 @@ import com.k2fsa.sherpa.onnx.OfflineTtsSupertonicModelConfig
 import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.parser.TextChunker
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
@@ -22,8 +20,9 @@ class SupertonicOfflineTtsEngine(
     override val engineType: TtsEngineChoice = TtsEngineChoice.SUPERTONIC_OFFLINE
     override val fileExtension: String = "wav"
 
-    private val mutex = Mutex()
+    private val gate = PriorityGate()
     private var offlineTts: OfflineTts? = null
+    private var generationsSinceLoad = 0
 
     private fun ensureLoaded(): OfflineTts {
         offlineTts?.let { return it }
@@ -31,7 +30,6 @@ class SupertonicOfflineTtsEngine(
             throw IOException("Офлайн-модель Supertonic 3 не установлена")
         }
         val dir = modelManager.modelDir.absolutePath
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val config = OfflineTtsConfig(
             model = OfflineTtsModelConfig(
                 supertonic = OfflineTtsSupertonicModelConfig(
@@ -43,13 +41,14 @@ class SupertonicOfflineTtsEngine(
                     unicodeIndexer = "$dir/unicode_indexer.bin",
                     voiceStyle = "$dir/voice.bin",
                 ),
-                numThreads = threads,
+                numThreads = 2,
                 debug = false,
                 provider = "cpu",
             ),
         )
         return OfflineTts(assetManager = null, config = config).also {
             offlineTts = it
+            generationsSinceLoad = 0
         }
     }
 
@@ -58,14 +57,33 @@ class SupertonicOfflineTtsEngine(
         language: String,
         voiceId: String,
         outputFile: File,
-    ): Result<File> = mutex.withLock {
+    ): Result<File> = synthesizeToFile(
+        text = text,
+        language = language,
+        voiceId = voiceId,
+        outputFile = outputFile,
+        priority = SynthesisPriority.HIGH,
+    )
+
+    suspend fun synthesizeToFile(
+        text: String,
+        language: String,
+        voiceId: String,
+        outputFile: File,
+        priority: SynthesisPriority = SynthesisPriority.HIGH,
+    ): Result<File> = gate.withPermit(priority) {
         withContext(Dispatchers.IO) {
             runCatching {
+                if (generationsSinceLoad >= RECYCLE_AFTER_GENERATIONS && offlineTts != null) {
+                    offlineTts?.free()
+                    offlineTts = null
+                    generationsSinceLoad = 0
+                }
                 val engine = ensureLoaded()
                 val sid = (voiceId.toIntOrNull() ?: 0).coerceIn(0, 9)
                 val steps = numStepsProvider().coerceIn(4, 10)
                 val lang = if (language == "en") "en" else "ru"
-                val chunks = TextChunker.splitForTts(text, maxChars = 420)
+                val chunks = TextChunker.splitForTts(text, maxChars = 240)
                 if (chunks.isEmpty()) {
                     throw IllegalArgumentException("Пустой текст для синтеза")
                 }
@@ -77,33 +95,38 @@ class SupertonicOfflineTtsEngine(
                     extra = mapOf("lang" to lang),
                 )
 
-                val sampleArrays = mutableListOf<FloatArray>()
-                var sampleRate = 0
-                for (chunk in chunks) {
-                    val audio = engine.generateWithConfig(text = chunk, config = genConfig)
-                    if (audio.samples.isEmpty()) {
-                        throw IOException("Supertonic 3 вернул пустое аудио")
-                    }
-                    sampleRate = audio.sampleRate
-                    sampleArrays.add(
-                        WavWriter.trimSilence(
-                            samples = audio.samples,
-                            sampleRate = sampleRate,
-                            padStartMs = 20,
-                            padEndMs = 30,
-                        ),
-                    )
-                }
-                if (sampleRate <= 0) {
-                    throw IOException("Некорректная частота дискретизации Supertonic 3")
-                }
-
-                val merged = WavWriter.concatWithSilence(sampleArrays, sampleRate, silenceMs = 90)
-                val trimmed = WavWriter.trimSilence(merged, sampleRate, padStartMs = 25, padEndMs = 55)
                 outputFile.parentFile?.mkdirs()
                 val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
+                var writer: WavWriter.StreamingWavFileWriter? = null
                 try {
-                    WavWriter.writePcm16MonoWav(trimmed, sampleRate, tempFile)
+                    for ((idx, chunk) in chunks.withIndex()) {
+                        val audio = engine.generateWithConfig(text = chunk, config = genConfig)
+                        if (audio.samples.isEmpty()) {
+                            throw IOException("Supertonic 3 вернул пустое аудио")
+                        }
+                        val trimmedChunk = WavWriter.trimSilence(
+                            samples = audio.samples,
+                            sampleRate = audio.sampleRate,
+                            padStartMs = if (idx == 0) 25 else 15,
+                            padEndMs = if (idx == chunks.lastIndex) 55 else 25,
+                        )
+                        val (downsampled, outRate) = WavWriter.downsampleTo22050(trimmedChunk, audio.sampleRate)
+                        if (outRate <= 0) {
+                            throw IOException("Некорректная частота дискретизации Supertonic 3")
+                        }
+                        val activeWriter = writer ?: WavWriter.StreamingWavFileWriter(tempFile, outRate).also {
+                            writer = it
+                        }
+                        if (idx > 0) {
+                            activeWriter.writeSilenceMs(90)
+                        }
+                        activeWriter.writeSamples(downsampled)
+                    }
+                    val finalWriter = writer ?: throw IOException("Supertonic 3 не сгенерировал аудио")
+                    finalWriter.finish()
+                    writer = null
+                    generationsSinceLoad++
+
                     if (outputFile.exists()) outputFile.delete()
                     if (!tempFile.renameTo(outputFile)) {
                         tempFile.copyTo(outputFile, overwrite = true)
@@ -111,6 +134,7 @@ class SupertonicOfflineTtsEngine(
                     }
                     outputFile
                 } catch (e: Throwable) {
+                    runCatching { writer?.close() }
                     tempFile.delete()
                     throw e
                 }
@@ -118,15 +142,23 @@ class SupertonicOfflineTtsEngine(
         }
     }
 
-    suspend fun release() = mutex.withLock {
+    suspend fun release() = gate.withPermit(SynthesisPriority.HIGH) {
         withContext(Dispatchers.IO) {
             offlineTts?.free()
             offlineTts = null
+            generationsSinceLoad = 0
         }
     }
 
-    fun releaseBlocking() {
-        offlineTts?.free()
-        offlineTts = null
+    suspend fun releaseIfLowPriority() = gate.withPermit(SynthesisPriority.LOW) {
+        withContext(Dispatchers.IO) {
+            offlineTts?.free()
+            offlineTts = null
+            generationsSinceLoad = 0
+        }
+    }
+
+    companion object {
+        private const val RECYCLE_AFTER_GENERATIONS = 60
     }
 }

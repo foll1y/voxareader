@@ -90,6 +90,7 @@ import com.voxareader.app.ui.components.ProgressRing
 import com.voxareader.app.ui.components.shortEngineDisplayName
 import com.voxareader.app.ui.theme.voxaColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.URI
@@ -671,10 +672,11 @@ fun LibraryScreen(
             confirmButton = {
                 Button(onClick = {
                     docPendingDelete = null
-                    if (playbackState.documentId == doc.id) {
-                        app.playbackController.stop()
-                    }
+                    app.audioDownloadManager.cancelIfDocument(doc.id)
+                    app.ttsOrchestrator.cancelPendingForDocument(doc.id)
+                    app.playbackController.stopIfDocument(doc.id)
                     scope.launch(Dispatchers.IO) {
+                        delay(150L)
                         app.audioCacheManager.deleteDocumentCache(doc.id)
                         app.database.documentDao().deleteDocumentById(doc.id)
                     }

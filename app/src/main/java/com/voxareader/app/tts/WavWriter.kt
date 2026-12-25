@@ -139,4 +139,147 @@ object WavWriter {
         }
         return result
     }
+
+    fun downsampleTo22050(samples: FloatArray, sampleRate: Int): Pair<FloatArray, Int> {
+        if (samples.isEmpty() || sampleRate <= 24000) return samples to sampleRate
+        val targetRate = 22050
+        if (sampleRate == 44100) {
+            val outSize = samples.size / 2
+            if (outSize == 0) return FloatArray(0) to targetRate
+            val out = FloatArray(outSize)
+            val lastIdx = samples.lastIndex
+            for (i in 0 until outSize) {
+                val c = i * 2
+                val s0 = samples[(c - 2).coerceAtLeast(0)]
+                val s1 = samples[(c - 1).coerceAtLeast(0)]
+                val s2 = samples[c]
+                val s3 = samples[(c + 1).coerceAtMost(lastIdx)]
+                val s4 = samples[(c + 2).coerceAtMost(lastIdx)]
+                out[i] = 0.0625f * s0 + 0.25f * s1 + 0.375f * s2 + 0.25f * s3 + 0.0625f * s4
+            }
+            return out to targetRate
+        }
+        val ratio = sampleRate.toDouble() / targetRate.toDouble()
+        val outSize = (samples.size / ratio).toInt().coerceAtLeast(1)
+        val out = FloatArray(outSize)
+        val lastIdx = samples.lastIndex
+        for (i in 0 until outSize) {
+            val srcPos = i * ratio
+            val idx0 = srcPos.toInt().coerceIn(0, lastIdx)
+            val idx1 = (idx0 + 1).coerceAtMost(lastIdx)
+            val frac = (srcPos - idx0).toFloat()
+            out[i] = samples[idx0] * (1f - frac) + samples[idx1] * frac
+        }
+        return out to targetRate
+    }
+
+    class StreamingWavFileWriter(
+        private val outputFile: File,
+        private val sampleRate: Int,
+    ) : java.io.Closeable {
+        private val stream: java.io.BufferedOutputStream
+        private val scratch = ByteArray(8192)
+        private var dataBytes = 0L
+        private var closed = false
+        private var finished = false
+
+        init {
+            require(sampleRate > 0) { "Invalid sampleRate: $sampleRate" }
+            outputFile.parentFile?.mkdirs()
+            stream = java.io.BufferedOutputStream(FileOutputStream(outputFile), 16384)
+            val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+            header.put('R'.code.toByte())
+            header.put('I'.code.toByte())
+            header.put('F'.code.toByte())
+            header.put('F'.code.toByte())
+            header.putInt(36) // placeholder
+            header.put('W'.code.toByte())
+            header.put('A'.code.toByte())
+            header.put('V'.code.toByte())
+            header.put('E'.code.toByte())
+            header.put('f'.code.toByte())
+            header.put('m'.code.toByte())
+            header.put('t'.code.toByte())
+            header.put(' '.code.toByte())
+            header.putInt(16)
+            header.putShort(1.toShort())
+            header.putShort(1.toShort())
+            header.putInt(sampleRate)
+            header.putInt(sampleRate * 2)
+            header.putShort(2.toShort())
+            header.putShort(16.toShort())
+            header.put('d'.code.toByte())
+            header.put('a'.code.toByte())
+            header.put('t'.code.toByte())
+            header.put('a'.code.toByte())
+            header.putInt(0) // placeholder
+            stream.write(header.array())
+        }
+
+        fun writeSamples(samples: FloatArray) {
+            check(!closed && !finished) { "StreamingWavFileWriter is already closed" }
+            var offset = 0
+            while (offset < samples.size) {
+                val count = minOf(4096, samples.size - offset)
+                var b = 0
+                for (i in 0 until count) {
+                    val sample = samples[offset + i]
+                    val clamped = when {
+                        sample.isNaN() -> 0f
+                        sample > 1f -> 1f
+                        sample < -1f -> -1f
+                        else -> sample
+                    }
+                    val pcm = (clamped * 32767f).toInt()
+                    scratch[b++] = (pcm and 0xFF).toByte()
+                    scratch[b++] = ((pcm shr 8) and 0xFF).toByte()
+                }
+                stream.write(scratch, 0, b)
+                dataBytes += b
+                offset += count
+            }
+        }
+
+        fun writeSilenceMs(silenceMs: Int) {
+            check(!closed && !finished) { "StreamingWavFileWriter is already closed" }
+            if (silenceMs <= 0) return
+            val totalSamples = (sampleRate.toLong() * silenceMs.toLong()) / 1000L
+            var remainingBytes = totalSamples * 2L
+            scratch.fill(0)
+            while (remainingBytes > 0L) {
+                val toWrite = minOf(scratch.size.toLong(), remainingBytes).toInt()
+                stream.write(scratch, 0, toWrite)
+                dataBytes += toWrite
+                remainingBytes -= toWrite
+            }
+        }
+
+        fun finish() {
+            if (finished) return
+            close()
+            finished = true
+            java.io.RandomAccessFile(outputFile, "rw").use { raf ->
+                val riffSize = (36L + dataBytes).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val dataSize = dataBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                val buf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+
+                raf.seek(4L)
+                buf.clear()
+                buf.putInt(riffSize)
+                raf.write(buf.array())
+
+                raf.seek(40L)
+                buf.clear()
+                buf.putInt(dataSize)
+                raf.write(buf.array())
+            }
+        }
+
+        override fun close() {
+            if (closed) return
+            closed = true
+            stream.flush()
+            stream.close()
+        }
+    }
 }

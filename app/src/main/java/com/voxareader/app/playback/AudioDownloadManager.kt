@@ -2,12 +2,14 @@ package com.voxareader.app.playback
 
 import com.voxareader.app.data.db.DocumentDao
 import com.voxareader.app.tts.AudioCacheManager
+import com.voxareader.app.tts.SynthesisPriority
 import com.voxareader.app.tts.TtsOrchestrator
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,16 +62,23 @@ class AudioDownloadManager(
                         paragraphIndex = p.paragraphIndex,
                         rawText = p.text,
                         language = doc.language,
+                        priority = SynthesisPriority.LOW,
                     )
                     if (res.isFailure) failures++
-                    val cachedCount = cacheManager.countCachedParagraphs(doc.id)
-                    documentDao.updateAudioCachedCount(doc.id, cachedCount)
+                    val step = idx + 1
+                    if (step % 5 == 0 || step == targets.size) {
+                        val cachedCount = cacheManager.countCachedParagraphs(doc.id)
+                        documentDao.updateAudioCachedCount(doc.id, cachedCount)
+                    }
                     _state.value = AudioDownloadState(
                         isDownloading = true,
                         documentId = documentId,
-                        done = idx + 1,
+                        done = step,
                         total = targets.size,
                     )
+                    if (res.getOrNull()?.fromCache == false && step < targets.size) {
+                        delay(80L)
+                    }
                 }
                 val summary = if (failures == 0) {
                     "Сохранено в кэш: ${targets.size} абз."
@@ -91,6 +100,12 @@ class AudioDownloadManager(
                 )
                 throw e
             }
+        }
+    }
+
+    fun cancelIfDocument(documentId: Long) {
+        if (_state.value.documentId == documentId) {
+            cancel()
         }
     }
 

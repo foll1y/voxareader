@@ -60,6 +60,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -70,16 +73,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voxareader.app.VoxaReaderApp
 import com.voxareader.app.data.backup.BackupManager
 import com.voxareader.app.data.prefs.AppSettings
+import com.voxareader.app.data.prefs.LocalBufferPreset
 import com.voxareader.app.data.prefs.ParagraphPausePreset
 import com.voxareader.app.data.prefs.ThemeMode
 import com.voxareader.app.data.prefs.TtsEngineChoice
+import com.voxareader.app.data.prefs.formatLocalBufferLabel
 import com.voxareader.app.tts.ModelDownloadState
 import com.voxareader.app.tts.VoiceCatalog
 import com.voxareader.app.ui.theme.voxaColors
+import com.voxareader.app.util.CrashLogManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -100,6 +107,7 @@ fun SettingsScreen(
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var isTestingVoice by remember { mutableStateOf(false) }
     var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+    var lastCrash by remember { mutableStateOf<String?>(null) }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -161,6 +169,7 @@ fun SettingsScreen(
     LaunchedEffect(Unit) {
         refreshCacheSize()
         app.supertonicModelManager.refreshState()
+        lastCrash = withContext(Dispatchers.IO) { CrashLogManager.readLastCrash(context) }
     }
 
     fun testSupertonicVoice() {
@@ -350,6 +359,73 @@ fun SettingsScreen(
                                 )
                             }
                         }
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Буфер предзагрузки", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = formatLocalBufferLabel(settings.localPrefetchCount),
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            LocalBufferPreset.entries.forEach { preset ->
+                                val selected = settings.localPrefetchCount == preset.count
+                                androidx.compose.material3.Surface(
+                                    onClick = {
+                                        scope.launch {
+                                            app.settingsRepository.setLocalPrefetchCount(preset.count)
+                                            app.playbackController.refreshQueue(restartCurrent = false)
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = if (selected) {
+                                        MaterialTheme.voxaColors.accentSoft
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                    },
+                                    border = BorderStroke(
+                                        width = if (selected) 1.5.dp else 1.dp,
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.voxaColors.glassBorder
+                                        },
+                                    ),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    androidx.compose.foundation.layout.Box(
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Text(
+                                            text = preset.label,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Slider(
+                            value = if (settings.localPrefetchCount < 0) 50f else settings.localPrefetchCount.toFloat(),
+                            onValueChange = { value ->
+                                scope.launch { app.settingsRepository.setLocalPrefetchCount(value.roundToInt()) }
+                            },
+                            onValueChangeFinished = {
+                                app.playbackController.refreshQueue(restartCurrent = false)
+                            },
+                            valueRange = 3f..50f,
+                        )
                         Spacer(Modifier.height(10.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
@@ -612,6 +688,43 @@ fun SettingsScreen(
                 }) {
                     Icon(Icons.Rounded.DeleteSweep, contentDescription = null)
                     Text("  Очистить аудиокэш")
+                }
+            }
+
+            // Diagnostics / Crash log
+            SectionCard(title = "Диагностика") {
+                val crashText = lastCrash
+                if (crashText.isNullOrBlank()) {
+                    Text(
+                        text = "Критических сбоев не зафиксировано",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    val preview = crashText.lineSequence().take(4).joinToString("\n")
+                    Text(
+                        text = preview,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("VoxaReader Crash Log", crashText))
+                            scope.launch { snackbarHostState.showSnackbar("Краш-лог скопирован") }
+                        }) {
+                            Text("Скопировать лог")
+                        }
+                        OutlinedButton(onClick = {
+                            scope.launch(Dispatchers.IO) {
+                                CrashLogManager.clearLastCrash(context)
+                                lastCrash = null
+                            }
+                        }) {
+                            Text("Очистить")
+                        }
+                    }
                 }
             }
         }

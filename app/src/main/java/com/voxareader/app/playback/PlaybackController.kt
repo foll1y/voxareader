@@ -64,6 +64,15 @@ class PlaybackController(private val context: Context) {
         context.startService(intent)
     }
 
+    fun stopIfDocument(documentId: Long) {
+        if (state.value.documentId != documentId) return
+        val intent = Intent(context, PlaybackService::class.java).apply {
+            action = PlaybackService.ACTION_STOP_IF_DOCUMENT
+            putExtra(PlaybackService.EXTRA_DOCUMENT_ID, documentId)
+        }
+        context.startService(intent)
+    }
+
     fun stop() {
         sendAction(PlaybackService.ACTION_STOP)
     }

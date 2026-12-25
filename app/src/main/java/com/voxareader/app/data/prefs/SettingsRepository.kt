@@ -47,6 +47,18 @@ enum class ParagraphPausePreset(
     }
 }
 
+enum class LocalBufferPreset(
+    val count: Int,
+    val label: String,
+) {
+    FIVE(5, "5 абз."),
+    FIFTEEN(15, "15 абз."),
+    THIRTY(30, "30 абз."),
+    CHAPTER(-1, "Вся глава"),
+}
+
+fun formatLocalBufferLabel(count: Int): String = if (count < 0) "Вся глава" else "$count абз."
+
 data class AppSettings(
     val ttsEngine: TtsEngineChoice = TtsEngineChoice.EDGE,
     val edgeVoiceId: String = "ru-RU-SvetlanaNeural",
@@ -57,6 +69,7 @@ data class AppSettings(
     val autoOfflineFallback: Boolean = true,
     val playbackSpeed: Float = 1.0f,
     val prefetchCount: Int = 3,
+    val localPrefetchCount: Int = 15,
     val paragraphPauseMs: Int = ParagraphPausePreset.SEAMLESS.ms,
     val focusReadingDimming: Boolean = true,
     val readerFontSizeSp: Int = 18,
@@ -75,6 +88,7 @@ class SettingsRepository(private val context: Context) {
         val AUTO_OFFLINE_FALLBACK = booleanPreferencesKey("auto_offline_fallback")
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val PREFETCH_COUNT = intPreferencesKey("prefetch_count")
+        val LOCAL_PREFETCH_COUNT = intPreferencesKey("local_prefetch_count")
         val PARAGRAPH_PAUSE_MS = intPreferencesKey("paragraph_pause_ms")
         val FOCUS_READING_DIMMING = booleanPreferencesKey("focus_reading_dimming")
         val READER_FONT_SIZE_SP = intPreferencesKey("reader_font_size_sp")
@@ -82,6 +96,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+        val rawLocal = prefs[Keys.LOCAL_PREFETCH_COUNT] ?: 15
         AppSettings(
             ttsEngine = prefs[Keys.TTS_ENGINE]
                 ?.let { runCatching { TtsEngineChoice.valueOf(it) }.getOrNull() }
@@ -94,6 +109,7 @@ class SettingsRepository(private val context: Context) {
             autoOfflineFallback = prefs[Keys.AUTO_OFFLINE_FALLBACK] ?: true,
             playbackSpeed = (prefs[Keys.PLAYBACK_SPEED] ?: 1.0f).coerceIn(0.6f, 2.5f),
             prefetchCount = (prefs[Keys.PREFETCH_COUNT] ?: 3).coerceIn(1, 6),
+            localPrefetchCount = if (rawLocal < 0) -1 else rawLocal.coerceIn(3, 50),
             paragraphPauseMs = (prefs[Keys.PARAGRAPH_PAUSE_MS] ?: ParagraphPausePreset.SEAMLESS.ms)
                 .coerceIn(0, 1000),
             focusReadingDimming = prefs[Keys.FOCUS_READING_DIMMING] ?: true,
@@ -140,6 +156,11 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setPrefetchCount(count: Int) {
         context.dataStore.edit { it[Keys.PREFETCH_COUNT] = count.coerceIn(1, 6) }
+    }
+
+    suspend fun setLocalPrefetchCount(count: Int) {
+        val normalized = if (count < 0) -1 else count.coerceIn(3, 50)
+        context.dataStore.edit { it[Keys.LOCAL_PREFETCH_COUNT] = normalized }
     }
 
     suspend fun setParagraphPauseMs(pauseMs: Int) {

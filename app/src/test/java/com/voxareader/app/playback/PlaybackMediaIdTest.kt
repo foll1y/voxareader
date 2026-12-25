@@ -1,6 +1,7 @@
 package com.voxareader.app.playback
 
 import com.voxareader.app.data.prefs.ParagraphPausePreset
+import com.voxareader.app.data.prefs.formatLocalBufferLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -34,5 +35,12 @@ class PlaybackMediaIdTest {
         assertEquals(ParagraphPausePreset.SHORT, ParagraphPausePreset.fromMs(340))
         assertEquals(ParagraphPausePreset.NORMAL, ParagraphPausePreset.fromMs(450))
         assertEquals(ParagraphPausePreset.NORMAL, ParagraphPausePreset.fromMs(700))
+    }
+
+    @Test
+    fun formatsLocalBufferLabels() {
+        assertEquals("Вся глава", formatLocalBufferLabel(-1))
+        assertEquals("5 абз.", formatLocalBufferLabel(5))
+        assertEquals("27 абз.", formatLocalBufferLabel(27))
     }
 }

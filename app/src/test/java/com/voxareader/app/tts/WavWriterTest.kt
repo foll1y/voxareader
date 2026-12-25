@@ -75,4 +75,46 @@ class WavWriterTest {
         val trimmed = WavWriter.trimSilence(silent, sampleRate = 1000, threshold = 0.008f)
         assertEquals(60, trimmed.size)
     }
+
+    @Test
+    fun downsamples44100To22050WithLowPassFilter() {
+        val dcInput = FloatArray(200) { 0.5f }
+        val (out, outRate) = WavWriter.downsampleTo22050(dcInput, sampleRate = 44100)
+        assertEquals(22050, outRate)
+        assertEquals(100, out.size)
+        assertTrue(out.all { kotlin.math.abs(it - 0.5f) < 0.0001f })
+    }
+
+    @Test
+    fun streamingWavWriterProducesValidHeaderAndSamples() {
+        val tmp = java.io.File.createTempFile("voxa-stream-", ".wav")
+        try {
+            val chunk1 = floatArrayOf(0.5f, -0.5f)
+            val chunk2 = floatArrayOf(1.0f, 0.0f)
+            val writer = WavWriter.StreamingWavFileWriter(tmp, sampleRate = 1000)
+            writer.writeSamples(chunk1)
+            writer.writeSilenceMs(10) // 10 samples
+            writer.writeSamples(chunk2)
+            writer.finish()
+
+            val wav = tmp.readBytes()
+            val totalSamples = 2 + 10 + 2
+            assertEquals(44 + totalSamples * 2, wav.size)
+            assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+            assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+            assertEquals("data", String(wav, 36, 4, Charsets.US_ASCII))
+
+            val buf = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN)
+            assertEquals(36 + totalSamples * 2, buf.getInt(4))
+            assertEquals(1000, buf.getInt(24))
+            assertEquals(totalSamples * 2, buf.getInt(40))
+            assertEquals((0.5f * 32767f).toInt().toShort(), buf.getShort(44))
+            assertEquals((-0.5f * 32767f).toInt().toShort(), buf.getShort(46))
+            assertTrue((0 until 10).all { buf.getShort(48 + it * 2) == 0.toShort() })
+            assertEquals(32767.toShort(), buf.getShort(48 + 20))
+            assertEquals(0.toShort(), buf.getShort(48 + 22))
+        } finally {
+            tmp.delete()
+        }
+    }
 }

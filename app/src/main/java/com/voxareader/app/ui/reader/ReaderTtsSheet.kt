@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -50,13 +51,16 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voxareader.app.VoxaReaderApp
 import com.voxareader.app.data.prefs.AppSettings
+import com.voxareader.app.data.prefs.LocalBufferPreset
 import com.voxareader.app.data.prefs.ParagraphPausePreset
 import com.voxareader.app.data.prefs.TtsEngineChoice
+import com.voxareader.app.data.prefs.formatLocalBufferLabel
 import com.voxareader.app.tts.ModelDownloadState
 import com.voxareader.app.tts.VoiceCatalog
 import com.voxareader.app.ui.settings.SettingsFormatters
 import com.voxareader.app.ui.theme.voxaColors
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -355,6 +359,79 @@ fun ReaderTtsSheet(
                             onClick = {},
                         )
                     }
+                }
+            }
+
+            // Local deep buffer controls (Supertonic 3 only)
+            if (settings.ttsEngine == TtsEngineChoice.SUPERTONIC_OFFLINE) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "Буфер очереди",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            text = formatLocalBufferLabel(settings.localPrefetchCount),
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        LocalBufferPreset.entries.forEach { preset ->
+                            val selected = settings.localPrefetchCount == preset.count
+                            Surface(
+                                onClick = {
+                                    scope.launch {
+                                        app.settingsRepository.setLocalPrefetchCount(preset.count)
+                                        app.playbackController.refreshQueue(restartCurrent = false)
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = if (selected) {
+                                    MaterialTheme.voxaColors.accentSoft
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                },
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = preset.label,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Slider(
+                        value = if (settings.localPrefetchCount < 0) 50f else settings.localPrefetchCount.toFloat(),
+                        onValueChange = { value ->
+                            scope.launch {
+                                app.settingsRepository.setLocalPrefetchCount(value.roundToInt())
+                            }
+                        },
+                        onValueChangeFinished = {
+                            app.playbackController.refreshQueue(restartCurrent = false)
+                        },
+                        valueRange = 3f..50f,
+                    )
                 }
             }
 

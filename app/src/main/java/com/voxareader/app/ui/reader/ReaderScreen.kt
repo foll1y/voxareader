@@ -80,6 +80,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -291,7 +295,13 @@ fun ReaderScreen(
                     )
                     Text(
                         text = if (paragraphs.isNotEmpty()) {
-                            "Абз. ${activeParagraphIndex + 1} из ${paragraphs.size} · пауза ${pausePreset.shortLabel}"
+                            buildString {
+                                append("Абз. ${activeParagraphIndex + 1} из ${paragraphs.size}")
+                                if (isThisDocActive && playbackState.bufferedAheadCount > 0) {
+                                    append(" · буфер +${playbackState.bufferedAheadCount}")
+                                }
+                                append(" · ${pausePreset.shortLabel}")
+                            }
                         } else {
                             "Загрузка…"
                         },
@@ -357,6 +367,7 @@ fun ReaderScreen(
             }
 
             // Focus-Reading Paragraphs
+            val accentBarColor = MaterialTheme.colorScheme.primary
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
@@ -380,10 +391,21 @@ fun ReaderScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
                             .alpha(paraAlpha)
                             .clip(RoundedCornerShape(14.dp))
                             .background(if (isActive) MaterialTheme.voxaColors.accentSoft else Color.Transparent)
+                            .drawBehind {
+                                if (isActive) {
+                                    val barWidth = 3.dp.toPx()
+                                    val vPad = 8.dp.toPx()
+                                    drawRoundRect(
+                                        color = accentBarColor,
+                                        topLeft = Offset(0f, vPad),
+                                        size = Size(barWidth, (size.height - vPad * 2f).coerceAtLeast(0f)),
+                                        cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f),
+                                    )
+                                }
+                            }
                             .combinedClickable(
                                 onClick = { startFrom(paragraph.paragraphIndex) },
                                 onLongClick = {
@@ -391,23 +413,9 @@ fun ReaderScreen(
                                     paragraphForAction = paragraph
                                 },
                             )
-                            .padding(end = 10.dp),
+                            .padding(start = 13.dp, end = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (isActive) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(vertical = 8.dp)
-                                    .width(3.dp)
-                                    .fillMaxHeight()
-                                    .clip(RoundedCornerShape(50))
-                                    .background(MaterialTheme.colorScheme.primary),
-                            )
-                            Spacer(Modifier.width(10.dp))
-                        } else {
-                            Spacer(Modifier.width(13.dp))
-                        }
-
                         Text(
                             text = paragraph.text,
                             modifier = Modifier

@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class TtsOrchestrator(
     private val cacheManager: AudioCacheManager,
@@ -28,17 +30,38 @@ class TtsOrchestrator(
     private val synthesisScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
 
+    private class InFlightEntry(
+        val docId: Long,
+        val task: Deferred<Result<SynthesisResult>>,
+        val waiters: AtomicInteger = AtomicInteger(0),
+        val started: AtomicBoolean = AtomicBoolean(false),
+    )
+
     private val _engineStatus = MutableStateFlow<PlaybackEngineStatus>(PlaybackEngineStatus.Idle)
     val engineStatus: StateFlow<PlaybackEngineStatus> = _engineStatus.asStateFlow()
 
     private val inFlightLock = Any()
-    private val inFlightTasks = HashMap<String, Deferred<Result<SynthesisResult>>>()
+    private val inFlightTasks = HashMap<String, InFlightEntry>()
+
+    fun cancelPendingForDocument(docId: Long) {
+        synchronized(inFlightLock) {
+            val iterator = inFlightTasks.entries.iterator()
+            while (iterator.hasNext()) {
+                val entry = iterator.next().value
+                if (entry.docId == docId && !entry.started.get()) {
+                    entry.task.cancel()
+                    iterator.remove()
+                }
+            }
+        }
+    }
 
     suspend fun getOrSynthesize(
         docId: Long,
         paragraphIndex: Int,
         rawText: String,
         language: String,
+        priority: SynthesisPriority = SynthesisPriority.HIGH,
     ): Result<SynthesisResult> {
         val settings = settingsProvider()
         val rules = rulesProvider()
@@ -51,7 +74,7 @@ class TtsOrchestrator(
             when (eng) {
                 TtsEngineChoice.EDGE -> VoiceCatalog.resolveEdgeVoice(settings.edgeVoiceId, language)
                 TtsEngineChoice.GOOGLE_CLOUD -> VoiceCatalog.resolveGoogleVoice(settings.googleVoiceId, language)
-                TtsEngineChoice.SUPERTONIC_OFFLINE -> "s${settings.supertonicSpeakerId}_st${settings.supertonicSteps}_${language}_t2"
+                TtsEngineChoice.SUPERTONIC_OFFLINE -> "s${settings.supertonicSpeakerId}_st${settings.supertonicSteps}_${language}_t3"
                 TtsEngineChoice.SYSTEM_ANDROID -> "sys_$language"
             }
         }
@@ -69,13 +92,14 @@ class TtsOrchestrator(
 
         // 2. Deduplicate concurrent synthesis for the exact same paragraph & voice
         val inFlightKey = "$docId:$paragraphIndex:${preferredEngine.name}:$preferredVoiceKey:${preparedText.hashCode()}"
-        val deferred = synchronized(inFlightLock) {
+        val entry = synchronized(inFlightLock) {
             val existing = inFlightTasks[inFlightKey]
-            if (existing != null && existing.isActive) {
+            if (existing != null && existing.task.isActive) {
+                existing.waiters.incrementAndGet()
                 existing
             } else {
-                lateinit var task: Deferred<Result<SynthesisResult>>
-                task = synthesisScope.async(start = CoroutineStart.LAZY) {
+                lateinit var created: InFlightEntry
+                val task = synthesisScope.async(start = CoroutineStart.LAZY) {
                     try {
                         synthesizeInternal(
                             docId = docId,
@@ -85,21 +109,34 @@ class TtsOrchestrator(
                             settings = settings,
                             preferredEngine = preferredEngine,
                             voiceKeyForEngine = voiceKeyForEngine,
+                            priority = priority,
+                            startedFlag = created.started,
                         )
                     } finally {
                         synchronized(inFlightLock) {
-                            if (inFlightTasks[inFlightKey] === task) {
+                            if (inFlightTasks[inFlightKey] === created) {
                                 inFlightTasks.remove(inFlightKey)
                             }
                         }
                     }
                 }
-                inFlightTasks[inFlightKey] = task
-                task
+                created = InFlightEntry(
+                    docId = docId,
+                    task = task,
+                    waiters = AtomicInteger(1),
+                )
+                inFlightTasks[inFlightKey] = created
+                created
             }
         }
-        deferred.start()
-        return deferred.await()
+        entry.task.start()
+        return try {
+            entry.task.await()
+        } finally {
+            if (entry.waiters.decrementAndGet() <= 0 && !entry.started.get()) {
+                entry.task.cancel()
+            }
+        }
     }
 
     private suspend fun synthesizeInternal(
@@ -110,6 +147,8 @@ class TtsOrchestrator(
         settings: AppSettings,
         preferredEngine: TtsEngineChoice,
         voiceKeyForEngine: (TtsEngineChoice) -> String,
+        priority: SynthesisPriority,
+        startedFlag: AtomicBoolean,
     ): Result<SynthesisResult> {
         val preferredVoiceKey = voiceKeyForEngine(preferredEngine)
         val preferredExt = engineInstance(preferredEngine)?.fileExtension ?: "mp3"
@@ -167,7 +206,12 @@ class TtsOrchestrator(
                 TtsEngineChoice.SYSTEM_ANDROID -> "default"
             }
 
-            val result = engine.synthesizeToFile(preparedText, language, voiceId, target)
+            startedFlag.set(true)
+            val result = if (candidate == TtsEngineChoice.SUPERTONIC_OFFLINE && engine is SupertonicOfflineTtsEngine) {
+                engine.synthesizeToFile(preparedText, language, voiceId, target, priority = priority)
+            } else {
+                engine.synthesizeToFile(preparedText, language, voiceId, target)
+            }
             if (result.isSuccess) {
                 val isFallback = candidate != preferredEngine
                 val label = if (isFallback) "${shortLabel(candidate)} (резерв)" else shortLabel(candidate)

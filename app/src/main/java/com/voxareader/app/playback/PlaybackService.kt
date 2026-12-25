@@ -1,5 +1,6 @@
 package com.voxareader.app.playback
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -29,6 +30,8 @@ import com.voxareader.app.VoxaReaderApp
 import com.voxareader.app.data.db.DocumentEntity
 import com.voxareader.app.data.db.ParagraphEntity
 import com.voxareader.app.data.prefs.ParagraphPausePreset
+import com.voxareader.app.data.prefs.TtsEngineChoice
+import com.voxareader.app.tts.SynthesisPriority
 import com.voxareader.app.tts.WavWriter
 import com.voxareader.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +67,7 @@ data class PlaybackUiState(
     val isLoading: Boolean = false,
     val speed: Float = 1.0f,
     val engineBadge: String = "",
+    val bufferedAheadCount: Int = 0,
     val errorMessage: String? = null,
     val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
     val sleepSecondsRemaining: Long? = null,
@@ -82,14 +86,19 @@ class PlaybackService : MediaSessionService() {
     private var currentIndex: Int = 0
     private var currentSpeed: Float = 1.0f
     private var currentPauseMs: Int = ParagraphPausePreset.SEAMLESS.ms
+    private var isInForeground: Boolean = false
 
     private var queueGeneration: Long = 0L
     private var activeFillGen: Long = -1L
+    private var activeDiskFillGen: Long = -1L
     private var queuedUpToIndex: Int = -1
+    private var diskBufferedUpToIndex: Int = -1
     private val queuedBadges = mutableMapOf<Int, String>()
 
+    private var startJob: Job? = null
     private var playJob: Job? = null
     private var queueFillJob: Job? = null
+    private var diskPrefetchJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var endOfChapterStopIndex: Int? = null
 
@@ -107,6 +116,7 @@ class PlaybackService : MediaSessionService() {
 
             if (newIndex != currentIndex) {
                 currentIndex = newIndex
+                val buffered = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) - newIndex).coerceAtLeast(0)
                 updateState {
                     it.copy(
                         documentId = doc.id,
@@ -116,6 +126,7 @@ class PlaybackService : MediaSessionService() {
                         totalParagraphs = paragraphs.size,
                         isLoading = false,
                         engineBadge = queuedBadges[newIndex] ?: it.engineBadge,
+                        bufferedAheadCount = buffered,
                         errorMessage = null,
                     )
                 }
@@ -134,6 +145,7 @@ class PlaybackService : MediaSessionService() {
                 player.removeMediaItems(0, curPos - 4)
             }
             ensureQueueFilled(queueGeneration)
+            startDiskPrefetch(queueGeneration)
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -203,16 +215,28 @@ class PlaybackService : MediaSessionService() {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_PLAY_DOCUMENT -> {
-                val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                } else {
-                    0
-                }
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, buildLoadingNotification(), fgType)
                 val docId = intent.getLongExtra(EXTRA_DOCUMENT_ID, -1L)
                 val startIdx = intent.getIntExtra(EXTRA_PARAGRAPH_INDEX, 0)
+                if (!isInForeground || currentDocument?.id != docId) {
+                    val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    } else {
+                        0
+                    }
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, buildLoadingNotification(), fgType)
+                    isInForeground = true
+                }
                 if (docId > 0L) {
-                    serviceScope.launch { startDocument(docId, startIdx) }
+                    if (currentDocument?.id == docId && paragraphs.isNotEmpty()) {
+                        startJob?.cancel()
+                        val clamped = startIdx.coerceIn(0, paragraphs.lastIndex)
+                        if (!seekIfQueued(docId, clamped)) {
+                            playFromParagraph(clamped)
+                        }
+                    } else {
+                        startJob?.cancel()
+                        startJob = serviceScope.launch { startDocument(docId, startIdx) }
+                    }
                 }
             }
             ACTION_TOGGLE_PLAY -> {
@@ -242,9 +266,19 @@ class PlaybackService : MediaSessionService() {
                 val restartCurrent = intent.getBooleanExtra(EXTRA_RESTART_CURRENT, false)
                 refreshQueue(restartCurrent)
             }
+            ACTION_STOP_IF_DOCUMENT -> {
+                val docId = intent.getLongExtra(EXTRA_DOCUMENT_ID, -1L)
+                if (currentDocument?.id == docId) {
+                    stopPlayback()
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    isInForeground = false
+                    stopSelf()
+                }
+            }
             ACTION_STOP -> {
                 stopPlayback()
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                isInForeground = false
                 stopSelf()
             }
         }
@@ -255,17 +289,20 @@ class PlaybackService : MediaSessionService() {
 
     override fun onDestroy() {
         queueGeneration++
+        startJob?.cancel()
         playJob?.cancel()
         queueFillJob?.cancel()
+        diskPrefetchJob?.cancel()
         sleepTimerJob?.cancel()
         queuedBadges.clear()
         queuedUpToIndex = -1
+        diskBufferedUpToIndex = -1
+        isInForeground = false
         player.removeListener(playerListener)
         mediaSession?.release()
         mediaSession = null
         player.release()
         serviceScope.cancel()
-        app.supertonicOfflineTtsEngine.releaseBlocking()
         super.onDestroy()
     }
 
@@ -297,11 +334,14 @@ class PlaybackService : MediaSessionService() {
 
         playJob?.cancel()
         queueFillJob?.cancel()
+        diskPrefetchJob?.cancel()
         queueGeneration++
         val gen = queueGeneration
         activeFillGen = -1L
+        activeDiskFillGen = -1L
         queuedBadges.clear()
         queuedUpToIndex = -1
+        diskBufferedUpToIndex = -1
 
         updateState {
             it.copy(
@@ -311,6 +351,7 @@ class PlaybackService : MediaSessionService() {
                 paragraphIndex = clamped,
                 totalParagraphs = paragraphs.size,
                 isLoading = true,
+                bufferedAheadCount = 0,
                 errorMessage = null,
             )
         }
@@ -332,6 +373,7 @@ class PlaybackService : MediaSessionService() {
                 paragraphIndex = clamped,
                 rawText = paragraph.text,
                 language = doc.language,
+                priority = SynthesisPriority.HIGH,
             )
             if (gen != queueGeneration) return@launch
 
@@ -339,6 +381,7 @@ class PlaybackService : MediaSessionService() {
                 val mediaItem = buildParagraphMediaItem(doc, clamped, synth.badgeLabel, synth.file)
                 queuedBadges[clamped] = synth.badgeLabel
                 queuedUpToIndex = clamped
+                diskBufferedUpToIndex = clamped
 
                 player.volume = 1.0f
                 player.setMediaItem(mediaItem)
@@ -353,15 +396,13 @@ class PlaybackService : MediaSessionService() {
                         isLoading = false,
                         isPlaying = autoPlay,
                         engineBadge = synth.badgeLabel,
+                        bufferedAheadCount = 0,
                         errorMessage = null,
                     )
                 }
 
                 // Refresh cached count in background
-                serviceScope.launch(Dispatchers.IO) {
-                    val count = app.audioCacheManager.countCachedParagraphs(doc.id)
-                    app.database.documentDao().updateAudioCachedCount(doc.id, count)
-                }
+                updateCachedCountAsync(doc.id)
 
                 ensureQueueFilled(gen)
             }.onFailure { err ->
@@ -386,7 +427,11 @@ class PlaybackService : MediaSessionService() {
             while (gen == queueGeneration) {
                 val settings = app.settingsRepository.currentSettings()
                 currentPauseMs = settings.paragraphPauseMs
-                val lookAhead = settings.prefetchCount.coerceIn(2, 6)
+                val lookAhead = if (settings.ttsEngine == TtsEngineChoice.SUPERTONIC_OFFLINE) {
+                    EXO_QUEUE_WINDOW_LOCAL
+                } else {
+                    settings.prefetchCount.coerceIn(2, 6)
+                }
                 val targetUpTo = (currentIndex + lookAhead).coerceAtMost(paragraphs.lastIndex)
                 val nextIdx = queuedUpToIndex + 1
 
@@ -395,11 +440,17 @@ class PlaybackService : MediaSessionService() {
                 if (stopCh != null && paragraphs[nextIdx].chapterIndex != stopCh) break
 
                 val nextParagraph = paragraphs[nextIdx]
+                val priority = if (nextIdx == currentIndex + 1) {
+                    SynthesisPriority.HIGH
+                } else {
+                    SynthesisPriority.LOW
+                }
                 val result = app.ttsOrchestrator.getOrSynthesize(
                     docId = doc.id,
                     paragraphIndex = nextIdx,
                     rawText = nextParagraph.text,
                     language = doc.language,
+                    priority = priority,
                 )
                 if (gen != queueGeneration) return@launch
 
@@ -434,6 +485,11 @@ class PlaybackService : MediaSessionService() {
                 val paragraphItemIndex = player.mediaItemCount
                 player.addMediaItem(mediaItem)
                 queuedUpToIndex = nextIdx
+                if (nextIdx > diskBufferedUpToIndex) {
+                    diskBufferedUpToIndex = nextIdx
+                }
+                val buffered = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) - currentIndex).coerceAtLeast(0)
+                updateState { it.copy(bufferedAheadCount = buffered) }
 
                 if (wasWaitingAtEnd) {
                     player.seekTo(paragraphItemIndex, 0L)
@@ -441,12 +497,112 @@ class PlaybackService : MediaSessionService() {
                     player.play()
                 }
 
-                serviceScope.launch(Dispatchers.IO) {
-                    val count = app.audioCacheManager.countCachedParagraphs(doc.id)
-                    app.database.documentDao().updateAudioCachedCount(doc.id, count)
+                if (!synth.fromCache) {
+                    updateCachedCountAsync(doc.id)
                 }
             }
+            if (gen == queueGeneration) {
+                startDiskPrefetch(gen)
+            }
         }
+    }
+
+    private fun startDiskPrefetch(gen: Long) {
+        val doc = currentDocument ?: return
+        if (gen != queueGeneration) return
+        if (diskPrefetchJob?.isActive == true && activeDiskFillGen == gen) return
+
+        activeDiskFillGen = gen
+        diskPrefetchJob = serviceScope.launch {
+            val settings = app.settingsRepository.currentSettings()
+            if (settings.ttsEngine != TtsEngineChoice.SUPERTONIC_OFFLINE ||
+                !app.supertonicModelManager.isModelReady()
+            ) {
+                return@launch
+            }
+            if (paragraphs.isEmpty()) return@launch
+
+            val targetUpTo = if (settings.localPrefetchCount < 0) {
+                val activeChapter = paragraphs.getOrNull(currentIndex)?.chapterIndex ?: return@launch
+                var chapterEnd = currentIndex
+                for (i in currentIndex..paragraphs.lastIndex) {
+                    if (paragraphs[i].chapterIndex == activeChapter) {
+                        chapterEnd = i
+                    } else {
+                        break
+                    }
+                }
+                chapterEnd.coerceAtMost((currentIndex + CHAPTER_DISK_PREFETCH_CAP).coerceAtMost(paragraphs.lastIndex))
+            } else {
+                (currentIndex + settings.localPrefetchCount.coerceIn(3, 50)).coerceAtMost(paragraphs.lastIndex)
+            }
+
+            var idx = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) + 1).coerceAtLeast(currentIndex + 1)
+            var synthesizedCount = 0
+            while (gen == queueGeneration && idx <= targetUpTo && idx < paragraphs.size) {
+                val stopCh = endOfChapterStopIndex
+                if (stopCh != null && paragraphs[idx].chapterIndex != stopCh) break
+                if (isMemoryTight()) break
+
+                val nextParagraph = paragraphs[idx]
+                val result = app.ttsOrchestrator.getOrSynthesize(
+                    docId = doc.id,
+                    paragraphIndex = idx,
+                    rawText = nextParagraph.text,
+                    language = doc.language,
+                    priority = SynthesisPriority.LOW,
+                )
+                if (gen != queueGeneration) return@launch
+
+                val synth = result.getOrNull() ?: break
+                if (idx > diskBufferedUpToIndex) {
+                    diskBufferedUpToIndex = idx
+                }
+                val buffered = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) - currentIndex).coerceAtLeast(0)
+                updateState { it.copy(bufferedAheadCount = buffered) }
+
+                if (!synth.fromCache) {
+                    synthesizedCount++
+                    if (synthesizedCount % 5 == 0) {
+                        updateCachedCountAsync(doc.id)
+                    }
+                    delay(100L)
+                }
+                idx++
+            }
+
+            if (synthesizedCount > 0 && gen == queueGeneration) {
+                updateCachedCountAsync(doc.id)
+            }
+        }
+    }
+
+    private fun isMemoryTight(): Boolean {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val mi = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(mi)
+        return mi.lowMemory || mi.availMem < LOW_MEMORY_PREFETCH_THRESHOLD_BYTES
+    }
+
+    private fun updateCachedCountAsync(docId: Long) {
+        serviceScope.launch(Dispatchers.IO) {
+            val count = app.audioCacheManager.countCachedParagraphs(docId)
+            app.database.documentDao().updateAudioCachedCount(docId, count)
+        }
+    }
+
+    private fun seekIfQueued(docId: Long, targetIndex: Int): Boolean {
+        val targetMediaId = paragraphMediaId(docId, targetIndex)
+        for (i in 0 until player.mediaItemCount) {
+            if (player.getMediaItemAt(i).mediaId == targetMediaId) {
+                player.seekTo(i, 0L)
+                if (!player.isPlaying) {
+                    player.play()
+                }
+                return true
+            }
+        }
+        return false
     }
 
     private fun handlePlaybackEnded() {
@@ -494,13 +650,17 @@ class PlaybackService : MediaSessionService() {
             playFromParagraph(currentIndex, autoPlay = shouldPlay)
         } else {
             queueFillJob?.cancel()
+            diskPrefetchJob?.cancel()
             queueGeneration++
             activeFillGen = -1L
+            activeDiskFillGen = -1L
             val curPos = player.currentMediaItemIndex
             if (curPos >= 0 && curPos + 1 < player.mediaItemCount) {
                 player.removeMediaItems(curPos + 1, player.mediaItemCount)
             }
             queuedUpToIndex = currentIndex
+            diskBufferedUpToIndex = currentIndex
+            updateState { it.copy(bufferedAheadCount = 0) }
             ensureQueueFilled(queueGeneration)
         }
     }
@@ -538,17 +698,9 @@ class PlaybackService : MediaSessionService() {
         val doc = currentDocument ?: return
         if (paragraphs.isEmpty()) return
         val target = (currentIndex + delta).coerceIn(0, paragraphs.lastIndex)
-        val targetMediaId = paragraphMediaId(doc.id, target)
-        for (i in 0 until player.mediaItemCount) {
-            if (player.getMediaItemAt(i).mediaId == targetMediaId) {
-                player.seekTo(i, 0L)
-                if (!player.isPlaying) {
-                    player.play()
-                }
-                return
-            }
+        if (!seekIfQueued(doc.id, target)) {
+            playFromParagraph(target)
         }
-        playFromParagraph(target)
     }
 
     private fun setSpeed(speed: Float) {
@@ -567,6 +719,7 @@ class PlaybackService : MediaSessionService() {
                 player.volume = 1.0f
                 updateState { it.copy(sleepTimerOption = option, sleepSecondsRemaining = null) }
                 ensureQueueFilled(queueGeneration)
+                startDiskPrefetch(queueGeneration)
             }
             SleepTimerOption.END_OF_CHAPTER -> {
                 val chapterIdx = paragraphs.getOrNull(currentIndex)?.chapterIndex
@@ -624,17 +777,24 @@ class PlaybackService : MediaSessionService() {
                 if (p != null && p > lastIdx) lastIdx = p
             }
             queuedUpToIndex = lastIdx
+            diskBufferedUpToIndex = minOf(diskBufferedUpToIndex, lastIdx)
+            val buffered = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) - currentIndex).coerceAtLeast(0)
+            updateState { it.copy(bufferedAheadCount = buffered) }
         }
     }
 
     private fun stopPlayback() {
         queueGeneration++
         activeFillGen = -1L
+        activeDiskFillGen = -1L
+        startJob?.cancel()
         playJob?.cancel()
         queueFillJob?.cancel()
+        diskPrefetchJob?.cancel()
         sleepTimerJob?.cancel()
         queuedBadges.clear()
         queuedUpToIndex = -1
+        diskBufferedUpToIndex = -1
         player.stop()
         player.clearMediaItems()
         updateState {
@@ -707,6 +867,10 @@ class PlaybackService : MediaSessionService() {
     companion object {
         const val NOTIFICATION_ID = 1001
         const val CHANNEL_ID = "voxareader_playback"
+        private const val EXO_QUEUE_WINDOW_LOCAL = 4
+        private const val CHAPTER_DISK_PREFETCH_CAP = 80
+        private const val LOW_MEMORY_PREFETCH_THRESHOLD_BYTES = 250L * 1024L * 1024L
+
         const val ACTION_PLAY_DOCUMENT = "com.voxareader.app.action.PLAY_DOCUMENT"
         const val ACTION_TOGGLE_PLAY = "com.voxareader.app.action.TOGGLE_PLAY"
         const val ACTION_PAUSE = "com.voxareader.app.action.PAUSE"
@@ -715,6 +879,7 @@ class PlaybackService : MediaSessionService() {
         const val ACTION_SET_SPEED = "com.voxareader.app.action.SET_SPEED"
         const val ACTION_SET_SLEEP_TIMER = "com.voxareader.app.action.SET_SLEEP_TIMER"
         const val ACTION_REFRESH_QUEUE = "com.voxareader.app.action.REFRESH_QUEUE"
+        const val ACTION_STOP_IF_DOCUMENT = "com.voxareader.app.action.STOP_IF_DOCUMENT"
         const val ACTION_STOP = "com.voxareader.app.action.STOP"
 
         const val EXTRA_DOCUMENT_ID = "extra_document_id"
