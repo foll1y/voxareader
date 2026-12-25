@@ -74,15 +74,41 @@ class EdgeTtsEngine(
     }
 
     private suspend fun synthesizeChunkWithRetry(chunk: String, voiceName: String): ByteArray {
-        return try {
-            synthesizeChunk(chunk, voiceName)
-        } catch (e: EdgeHttp403Exception) {
-            if (EdgeTtsDrm.handleServerDateHeader(e.serverDateHeader)) {
-                synthesizeChunk(chunk, voiceName)
-            } else {
-                throw e
+        var lastError: Throwable? = null
+        val candidates = if (voiceName == "ru-RU-DmitryNeural") {
+            listOf("ru-RU-DmitryNeural", "ru-RU-SvetlanaNeural")
+        } else {
+            listOf(voiceName)
+        }
+
+        for (candidate in candidates) {
+            // Up to 2 attempts per voice (clock skew correction on 403 or fresh socket on IOException)
+            for (attempt in 1..2) {
+                try {
+                    return synthesizeChunk(chunk, candidate)
+                } catch (e: EdgeHttp403Exception) {
+                    lastError = e
+                    if (attempt == 1 && EdgeTtsDrm.handleServerDateHeader(e.serverDateHeader)) {
+                        continue
+                    }
+                    break
+                } catch (e: IOException) {
+                    lastError = e
+                    if (attempt == 1) continue
+                }
             }
         }
+
+        val errMsg = lastError?.message.orEmpty()
+        if (errMsg.contains("Connection reset", ignoreCase = true) ||
+            errMsg.contains("закрыл соединение", ignoreCase = true)
+        ) {
+            throw IOException(
+                "Edge TTS оборвал соединение ($errMsg). Возможна блокировка speech.platform.bing.com провайдером — попробуйте другой голос (Svetlana / Brian), VPN, Google Cloud TTS или офлайн Supertonic 3.",
+                lastError,
+            )
+        }
+        throw lastError ?: IOException("Edge TTS недоступен")
     }
 
     private suspend fun synthesizeChunk(chunk: String, voiceName: String): ByteArray =
@@ -104,6 +130,7 @@ class EdgeTtsEngine(
                 .header("Cache-Control", "no-cache")
                 .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
                 .header("User-Agent", userAgent)
+                .header("Accept-Encoding", "gzip, deflate, br, zstd")
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header("Cookie", "muid=${EdgeTtsDrm.generateMuid()};")
                 .build()
@@ -135,7 +162,12 @@ class EdgeTtsEngine(
                     if (text.contains("Path:turn.end")) {
                         if (completed.compareAndSet(false, true)) {
                             webSocket.close(1000, "done")
-                            cont.resume(audioStream.toByteArray())
+                            val collected = audioStream.toByteArray()
+                            if (collected.isNotEmpty()) {
+                                cont.resume(collected)
+                            } else {
+                                cont.resumeWithException(IOException("Edge TTS закрыл соединение без аудио (turn.end)"))
+                            }
                         }
                     }
                 }
@@ -192,6 +224,7 @@ class EdgeTtsEngine(
         }
 
     internal fun buildSsml(voiceName: String, rawText: String): String {
+        val fullVoice = toFullVoiceName(voiceName)
         val cleaned = rawText.replace(Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]"), " ")
         val escaped = cleaned
             .replace("&", "&amp;")
@@ -200,7 +233,7 @@ class EdgeTtsEngine(
             .replace("\"", "&quot;")
             .replace("'", "&apos;")
         return "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'>" +
-            "<voice name='$voiceName'>" +
+            "<voice name='$fullVoice'>" +
             "<prosody pitch='+0Hz' rate='+0%' volume='+0%'>" +
             escaped +
             "</prosody></voice></speak>"
@@ -210,4 +243,21 @@ class EdgeTtsEngine(
         val serverDateHeader: String?,
         cause: Throwable?,
     ) : IOException("Edge TTS вернул HTTP 403", cause)
+
+    companion object {
+        private val SHORT_VOICE_REGEX = Regex("^([a-z]{2,}(?:-[A-Z][a-z]{3})?)-([A-Z]{2,})-(.+Neural)$")
+
+        fun toFullVoiceName(voice: String): String {
+            val match = SHORT_VOICE_REGEX.matchEntire(voice.trim()) ?: return voice
+            val lang = match.groupValues[1]
+            var region = match.groupValues[2]
+            var name = match.groupValues[3]
+            val dashIdx = name.indexOf('-')
+            if (dashIdx != -1) {
+                region = "$region-${name.substring(0, dashIdx)}"
+                name = name.substring(dashIdx + 1)
+            }
+            return "Microsoft Server Speech Text to Speech Voice ($lang-$region, $name)"
+        }
+    }
 }

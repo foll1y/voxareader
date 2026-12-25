@@ -30,7 +30,7 @@ enum class ThemeMode(val displayName: String) {
 
 data class AppSettings(
     val ttsEngine: TtsEngineChoice = TtsEngineChoice.EDGE,
-    val edgeVoiceId: String = "ru-RU-DmitryNeural",
+    val edgeVoiceId: String = "ru-RU-SvetlanaNeural",
     val googleApiKey: String = "",
     val googleVoiceId: String = "ru-RU-Chirp3-HD-Charon",
     val supertonicSpeakerId: Int = 0,
@@ -63,7 +63,7 @@ class SettingsRepository(private val context: Context) {
             ttsEngine = prefs[Keys.TTS_ENGINE]
                 ?.let { runCatching { TtsEngineChoice.valueOf(it) }.getOrNull() }
                 ?: TtsEngineChoice.EDGE,
-            edgeVoiceId = prefs[Keys.EDGE_VOICE_ID] ?: "ru-RU-DmitryNeural",
+            edgeVoiceId = prefs[Keys.EDGE_VOICE_ID] ?: "ru-RU-SvetlanaNeural",
             googleApiKey = prefs[Keys.GOOGLE_API_KEY] ?: "",
             googleVoiceId = prefs[Keys.GOOGLE_VOICE_ID] ?: "ru-RU-Chirp3-HD-Charon",
             supertonicSpeakerId = (prefs[Keys.SUPERTONIC_SPEAKER_ID] ?: 0).coerceIn(0, 9),

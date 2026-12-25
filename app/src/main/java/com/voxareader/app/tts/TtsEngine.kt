@@ -36,10 +36,12 @@ interface TtsEngine {
 
 object VoiceCatalog {
     val edgeVoices = listOf(
-        VoiceOption("ru-RU-DmitryNeural", "Дмитрий (муж., RU)", "ru", TtsEngineChoice.EDGE),
         VoiceOption("ru-RU-SvetlanaNeural", "Светлана (жен., RU)", "ru", TtsEngineChoice.EDGE),
-        VoiceOption("en-US-AndrewMultilingualNeural", "Andrew (мульти, EN/RU)", "en", TtsEngineChoice.EDGE),
-        VoiceOption("en-US-EmmaMultilingualNeural", "Emma (мульти, EN/RU)", "en", TtsEngineChoice.EDGE),
+        VoiceOption("en-US-BrianMultilingualNeural", "Brian (муж., мульти EN/RU)", "multi", TtsEngineChoice.EDGE),
+        VoiceOption("en-US-AndrewMultilingualNeural", "Andrew (муж., мульти EN/RU)", "multi", TtsEngineChoice.EDGE),
+        VoiceOption("en-US-AvaMultilingualNeural", "Ava (жен., мульти EN/RU)", "multi", TtsEngineChoice.EDGE),
+        VoiceOption("en-US-EmmaMultilingualNeural", "Emma (жен., мульти EN/RU)", "multi", TtsEngineChoice.EDGE),
+        VoiceOption("ru-RU-DmitryNeural", "Дмитрий (муж., RU — иногда сбоит у MS)", "ru", TtsEngineChoice.EDGE),
     )
 
     val googleVoices = listOf(

@@ -1,6 +1,7 @@
 package com.voxareader.app.tts
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -41,10 +42,16 @@ class SupertonicModelManager(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .followRedirects(true)
+        .followSslRedirects(true)
         .build(),
 ) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        if (throwable !is CancellationException) {
+            _state.value = ModelDownloadState.Error(throwable.message ?: "Ошибка загрузки модели")
+        }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private var downloadJob: Job? = null
     @Volatile
     private var activeCall: okhttp3.Call? = null
@@ -75,6 +82,13 @@ class SupertonicModelManager(
         downloadJob = scope.launch {
             val parent = modelDir.parentFile ?: modelDir
             parent.mkdirs()
+            val minRequiredBytes = 300L * 1024L * 1024L
+            if (parent.usableSpace in 1 until minRequiredBytes) {
+                _state.value = ModelDownloadState.Error(
+                    "Недостаточно свободного места (нужно минимум ~300 МБ для загрузки и распаковки модели)",
+                )
+                return@launch
+            }
             val archiveFile = File(parent, "supertonic-3.tar.bz2.tmp")
             val stagingDir = File(parent, "supertonic-3-staging")
             try {

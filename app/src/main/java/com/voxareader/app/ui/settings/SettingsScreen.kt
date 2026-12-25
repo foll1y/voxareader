@@ -266,9 +266,13 @@ fun SettingsScreen(
                         }
                     }
                     is ModelDownloadState.Downloading -> {
-                        val dlMb = s.bytesDownloaded / (1024.0 * 1024.0)
-                        val totMb = s.totalBytes / (1024.0 * 1024.0)
-                        Text("Загрузка: ${s.percent}% (%.1f / %.1f МБ)".format(dlMb, totMb))
+                        Text(
+                            SettingsFormatters.formatDownloadProgress(
+                                percent = s.percent,
+                                bytesDownloaded = s.bytesDownloaded,
+                                totalBytes = s.totalBytes,
+                            ),
+                        )
                         Spacer(Modifier.height(6.dp))
                         LinearProgressIndicator(
                             progress = { s.percent / 100f },
@@ -296,9 +300,9 @@ fun SettingsScreen(
                         }
                     }
                     is ModelDownloadState.Ready -> {
-                        val sizeMb = s.sizeBytes / (1024.0 * 1024.0)
+                        val sizeMb = SettingsFormatters.formatMegabytes(s.sizeBytes)
                         Text(
-                            "Установлена (%.1f МБ) — готова к работе офлайн".format(sizeMb),
+                            "Установлена ($sizeMb МБ) — готова к работе офлайн",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.secondary,
                         )
@@ -452,8 +456,8 @@ fun SettingsScreen(
 
             // Cache
             SectionCard(title = "Аудиокэш и бэкап") {
-                val mb = cacheBytes / (1024.0 * 1024.0)
-                Text("Занято аудиокэшем: %.1f МБ".format(mb))
+                val mb = SettingsFormatters.formatMegabytes(cacheBytes)
+                Text("Занято аудиокэшем: $mb МБ")
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "Android Auto Backup автоматически сохраняет библиотеку, позиции и закладки (аудиокэш и модели исключены, чтобы уложиться в лимит 25 МБ). Ручной бэкап сохраняет все тексты, позиции, закладки и словарь произношения без API-ключа Google Cloud.",
