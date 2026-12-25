@@ -211,4 +211,105 @@ class TtsOrchestratorTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun invalidatesCacheAndRemovesStaleFileWhenPronunciationRuleChanges() = runTest {
+        val dir = Files.createTempDirectory("tts-orch-rule").toFile()
+        try {
+            val cache = AudioCacheManager(dir)
+            val edge = FakeEngine(TtsEngineChoice.EDGE)
+            var activeRules = emptyList<com.voxareader.app.data.db.PronunciationRuleEntity>()
+            val orchestrator = TtsOrchestrator(
+                cacheManager = cache,
+                edgeEngine = edge,
+                googleEngine = FakeEngine(TtsEngineChoice.GOOGLE_CLOUD),
+                systemEngine = FakeEngine(TtsEngineChoice.SYSTEM_ANDROID, "wav"),
+                isNetworkAvailable = { true },
+                settingsProvider = { AppSettings(ttsEngine = TtsEngineChoice.EDGE) },
+                rulesProvider = { activeRules },
+            )
+
+            val first = orchestrator.getOrSynthesize(10L, 0, "Новый API", "ru").getOrThrow()
+            assertTrue(!first.fromCache)
+            assertTrue(first.file.exists())
+
+            activeRules = listOf(
+                com.voxareader.app.data.db.PronunciationRuleEntity(
+                    pattern = "API",
+                    replacement = "эй-пи-ай",
+                    isRegex = false,
+                    enabled = true,
+                ),
+            )
+
+            val second = orchestrator.getOrSynthesize(10L, 0, "Новый API", "ru").getOrThrow()
+            assertTrue(!second.fromCache)
+            assertEquals(2, edge.calls)
+            assertTrue(second.file.exists())
+            assertTrue(!first.file.exists())
+            assertTrue(first.file.absolutePath != second.file.absolutePath)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun offlineFallbackCacheIgnoresAudioWithDifferentPreparedTextHash() = runTest {
+        val dir = Files.createTempDirectory("tts-orch-offline-hash").toFile()
+        try {
+            val cache = AudioCacheManager(dir)
+            val oldTarget = cache.targetFile(11L, 0, TtsEngineChoice.EDGE, "ru-RU-SvetlanaNeural", "Новый API", "mp3")
+            oldTarget.parentFile?.mkdirs()
+            oldTarget.writeBytes(ByteArray(256) { 2 })
+
+            val match = cache.findAnyForParagraph(11L, 0, "Новый API")
+            val mismatch = cache.findAnyForParagraph(11L, 0, "Новый эй-пи-ай")
+
+            assertEquals(oldTarget.absolutePath, match?.first?.absolutePath)
+            assertEquals(null, mismatch)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun findExactDoesNotCreateEmptyDirectoryOnCacheMiss() {
+        val dir = Files.createTempDirectory("tts-orch-nodir").toFile()
+        try {
+            val cache = AudioCacheManager(dir)
+            val missed = cache.findExact(999L, 0, TtsEngineChoice.EDGE, "ru-RU-SvetlanaNeural", "Текст", "mp3")
+            assertEquals(null, missed)
+            assertTrue(!File(dir, "999").exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun lruEvictionDeletesOldestUnprotectedFilesFirst() {
+        val dir = Files.createTempDirectory("tts-orch-lru").toFile()
+        try {
+            val cache = AudioCacheManager(dir, maxSizeBytes = 500L)
+            val oldDocFile = File(cache.docDir(1L, create = true), "0_edge_aaaa_bbbb.mp3")
+            val midDocFile = File(cache.docDir(2L, create = true), "0_edge_aaaa_bbbb.mp3")
+            val protectedFile = File(cache.docDir(3L, create = true), "0_edge_aaaa_bbbb.mp3")
+
+            oldDocFile.writeBytes(ByteArray(250) { 1 })
+            midDocFile.writeBytes(ByteArray(250) { 2 })
+            protectedFile.writeBytes(ByteArray(250) { 3 })
+
+            oldDocFile.setLastModified(1_000L)
+            midDocFile.setLastModified(2_000L)
+            protectedFile.setLastModified(500L)
+
+            val evicted = cache.evictIfNeeded(protectedDocId = 3L)
+
+            assertTrue(evicted.contains(1L))
+            assertTrue(!oldDocFile.exists())
+            assertTrue(protectedFile.exists())
+            assertTrue(cache.totalSizeBytes() <= 500L)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -93,10 +93,13 @@ class SupertonicModelManager(
             val stagingDir = File(parent, "supertonic-3-staging")
             try {
                 _state.value = ModelDownloadState.Downloading(0, 0L, EXPECTED_ARCHIVE_BYTES)
-                downloadArchive(MODEL_URL, archiveFile) { downloaded, total ->
+                val actualSha256 = downloadArchive(MODEL_URL, archiveFile) { downloaded, total ->
                     val effectiveTotal = if (total > 0L) total else EXPECTED_ARCHIVE_BYTES
                     val pct = ((downloaded * 100L) / effectiveTotal).toInt().coerceIn(0, 100)
                     _state.value = ModelDownloadState.Downloading(pct, downloaded, effectiveTotal)
+                }
+                if (!actualSha256.equals(EXPECTED_ARCHIVE_SHA256, ignoreCase = true)) {
+                    throw IOException("Контрольная сумма архива модели не совпала — повторите загрузку")
                 }
 
                 if (stagingDir.exists()) stagingDir.deleteRecursively()
@@ -156,10 +159,11 @@ class SupertonicModelManager(
         url: String,
         target: File,
         onProgress: (downloaded: Long, total: Long) -> Unit,
-    ) = withContext(Dispatchers.IO) {
+    ): String = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url).build()
         val call = httpClient.newCall(request)
         activeCall = call
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
         try {
             call.execute().use { response ->
                 if (!response.isSuccessful) {
@@ -175,6 +179,7 @@ class SupertonicModelManager(
                         while (isActive) {
                             val read = input.read(buf)
                             if (read == -1) break
+                            digest.update(buf, 0, read)
                             output.write(buf, 0, read)
                             downloaded += read
                             if (downloaded - lastReport >= 256 * 1024 || downloaded == total) {
@@ -187,6 +192,7 @@ class SupertonicModelManager(
                     }
                 }
                 onProgress(downloaded, total)
+                digest.digest().joinToString("") { "%02x".format(it) }
             }
         } catch (e: IOException) {
             if (!isActive || call.isCanceled()) {
@@ -202,6 +208,7 @@ class SupertonicModelManager(
         const val MODEL_URL =
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2"
         const val EXPECTED_ARCHIVE_BYTES = 128_774_318L
+        const val EXPECTED_ARCHIVE_SHA256 = "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427"
 
         val REQUIRED_FILES = listOf(
             "duration_predictor.int8.onnx",
@@ -212,6 +219,23 @@ class SupertonicModelManager(
             "unicode_indexer.bin",
             "voice.bin",
         )
+
+        fun sha256Hex(inputStream: InputStream): String {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val read = inputStream.read(buf)
+                if (read == -1) break
+                digest.update(buf, 0, read)
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+
+        fun verifySha256(file: File, expectedHex: String): Boolean {
+            if (!file.exists() || !file.isFile) return false
+            val actual = FileInputStream(file).use { sha256Hex(it) }
+            return actual.equals(expectedHex.trim(), ignoreCase = true)
+        }
 
         /**
          * Safely extracts a .tar.bz2 stream into targetDir, stripping a single top-level directory

@@ -124,4 +124,98 @@ class BookParsersTest {
         assertTrue(chunks.size >= 4)
         assertTrue(chunks.all { it.length <= 250 })
     }
+
+    @Test
+    fun epubSkipsBinaryAssetsAndParsesChapters() {
+        val zipOut = ByteArrayOutputStream()
+        ZipOutputStream(zipOut).use { zos ->
+            fun add(name: String, content: ByteArray) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(content)
+                zos.closeEntry()
+            }
+            add("mimetype", "application/epub+zip".toByteArray(Charsets.UTF_8))
+            add(
+                "META-INF/container.xml",
+                """
+                <?xml version="1.0"?>
+                <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+                  <rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+                </container>
+                """.trimIndent().toByteArray(Charsets.UTF_8),
+            )
+            add(
+                "OEBPS/content.opf",
+                """
+                <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+                  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                    <dc:title>Книга с картинками</dc:title>
+                  </metadata>
+                  <manifest>
+                    <item id="cover" href="images/cover.jpg" media-type="image/jpeg"/>
+                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                  </manifest>
+                  <spine><itemref idref="ch1"/></spine>
+                </package>
+                """.trimIndent().toByteArray(Charsets.UTF_8),
+            )
+            add("OEBPS/images/cover.jpg", ByteArray(200_000) { 0x55 })
+            add("OEBPS/ch1.xhtml", "<html><body><h1>Глава</h1><p>Текст главы без бинарных данных.</p></body></html>".toByteArray(Charsets.UTF_8))
+        }
+
+        val doc = EpubParser.parse(ByteArrayInputStream(zipOut.toByteArray()))
+        assertEquals("Книга с картинками", doc.title)
+        assertEquals(1, doc.chapters.size)
+        assertTrue(doc.paragraphs.any { it.text.contains("Текст главы") })
+    }
+
+    @Test
+    fun fb2SafelyHandlesDoctypeAndDoesNotExpandBillionLaughs() {
+        val fb2WithEntities = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <!DOCTYPE FictionBook [
+              <!ENTITY lol "lol">
+              <!ENTITY lol2 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">
+              <!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">
+              <!ENTITY lol4 "&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;&lol3;">
+            ]>
+            <FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">
+              <description>
+                <title-info>
+                  <book-title>Безопасная книга</book-title>
+                </title-info>
+              </description>
+              <body>
+                <section>
+                  <title><p>Вступление</p></title>
+                  <p>Нормальный абзац и проверка &lol4;.</p>
+                </section>
+              </body>
+            </FictionBook>
+        """.trimIndent()
+
+        val doc = Fb2Parser.parse(ByteArrayInputStream(fb2WithEntities.toByteArray(Charsets.UTF_8)))
+        assertEquals("Безопасная книга", doc.title)
+        val joined = doc.paragraphs.joinToString(" ") { it.text }
+        assertTrue(joined.contains("Нормальный абзац"))
+        assertTrue(joined.length < 500)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun fb2ZipRejectsOversizedUncompressedPayload() {
+        val bigPayload = "<FictionBook><body><section><p>${"a".repeat(20_000)}</p></section></body></FictionBook>"
+            .toByteArray(Charsets.UTF_8)
+        val zipOut = ByteArrayOutputStream()
+        ZipOutputStream(zipOut).use { zos ->
+            zos.putNextEntry(ZipEntry("bomb.fb2"))
+            zos.write(bigPayload)
+            zos.closeEntry()
+        }
+        Fb2Parser.parse(
+            inputStream = ByteArrayInputStream(zipOut.toByteArray()),
+            fallbackTitle = "Bomb",
+            maxInputBytes = 100_000L,
+            maxUncompressedBytes = 1_024L,
+        )
+    }
 }

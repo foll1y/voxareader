@@ -218,10 +218,22 @@ class PlaybackService : MediaSessionService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        when (intent?.action) {
+        val nonNullIntent = intent ?: return if (currentDocument != null || isInForeground) START_STICKY else START_NOT_STICKY
+        val action = nonNullIntent.action
+        if (action != null && action.startsWith(CUSTOM_ACTION_PREFIX)) {
+            val token = nonNullIntent.getStringExtra(EXTRA_CALLER_TOKEN)
+            if (token != INTERNAL_CALLER_TOKEN) {
+                if (!isInForeground && currentDocument == null) {
+                    stopSelf(startId)
+                }
+                return START_NOT_STICKY
+            }
+        }
+
+        when (action) {
             ACTION_PLAY_DOCUMENT -> {
-                val docId = intent.getLongExtra(EXTRA_DOCUMENT_ID, -1L)
-                val startIdx = intent.getIntExtra(EXTRA_PARAGRAPH_INDEX, 0)
+                val docId = nonNullIntent.getLongExtra(EXTRA_DOCUMENT_ID, -1L)
+                val startIdx = nonNullIntent.getIntExtra(EXTRA_PARAGRAPH_INDEX, 0)
                 if (!isInForeground || currentDocument?.id != docId) {
                     val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
@@ -231,17 +243,19 @@ class PlaybackService : MediaSessionService() {
                     ServiceCompat.startForeground(this, NOTIFICATION_ID, buildLoadingNotification(), fgType)
                     isInForeground = true
                 }
-                if (docId > 0L) {
-                    if (currentDocument?.id == docId && paragraphs.isNotEmpty()) {
-                        startJob?.cancel()
-                        val clamped = startIdx.coerceIn(0, paragraphs.lastIndex)
-                        if (!seekIfQueued(docId, clamped)) {
-                            playFromParagraph(clamped)
-                        }
-                    } else {
-                        startJob?.cancel()
-                        startJob = serviceScope.launch { startDocument(docId, startIdx) }
+                if (docId <= 0L) {
+                    stopForegroundIfIdle(startId)
+                    return START_NOT_STICKY
+                }
+                if (currentDocument?.id == docId && paragraphs.isNotEmpty()) {
+                    startJob?.cancel()
+                    val clamped = startIdx.coerceIn(0, paragraphs.lastIndex)
+                    if (!seekIfQueued(docId, clamped)) {
+                        playFromParagraph(clamped)
                     }
+                } else {
+                    startJob?.cancel()
+                    startJob = serviceScope.launch { startDocument(docId, startIdx) }
                 }
             }
             ACTION_TOGGLE_PLAY -> {
@@ -250,7 +264,7 @@ class PlaybackService : MediaSessionService() {
                 } else if (player.mediaItemCount > 0 && player.playbackState != Player.STATE_ENDED) {
                     player.play()
                 } else {
-                    if (currentDocument?.id == null) return START_STICKY
+                    if (currentDocument?.id == null) return START_NOT_STICKY
                     playFromParagraph(currentIndex)
                 }
             }
@@ -258,21 +272,21 @@ class PlaybackService : MediaSessionService() {
             ACTION_NEXT -> skipBy(+1)
             ACTION_PREV -> skipBy(-1)
             ACTION_SET_SPEED -> {
-                val speed = intent.getFloatExtra(EXTRA_SPEED, 1.0f).coerceIn(0.6f, 2.5f)
+                val speed = nonNullIntent.getFloatExtra(EXTRA_SPEED, 1.0f).coerceIn(0.6f, 2.5f)
                 setSpeed(speed)
             }
             ACTION_SET_SLEEP_TIMER -> {
-                val optionName = intent.getStringExtra(EXTRA_SLEEP_TIMER_OPTION)
+                val optionName = nonNullIntent.getStringExtra(EXTRA_SLEEP_TIMER_OPTION)
                 val option = optionName?.let { runCatching { SleepTimerOption.valueOf(it) }.getOrNull() }
                     ?: SleepTimerOption.OFF
                 setSleepTimer(option)
             }
             ACTION_REFRESH_QUEUE -> {
-                val restartCurrent = intent.getBooleanExtra(EXTRA_RESTART_CURRENT, false)
+                val restartCurrent = nonNullIntent.getBooleanExtra(EXTRA_RESTART_CURRENT, false)
                 refreshQueue(restartCurrent)
             }
             ACTION_STOP_IF_DOCUMENT -> {
-                val docId = intent.getLongExtra(EXTRA_DOCUMENT_ID, -1L)
+                val docId = nonNullIntent.getLongExtra(EXTRA_DOCUMENT_ID, -1L)
                 if (currentDocument?.id == docId) {
                     stopPlayback()
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -287,7 +301,17 @@ class PlaybackService : MediaSessionService() {
                 stopSelf()
             }
         }
-        return START_STICKY
+        return if (currentDocument != null || isInForeground) START_STICKY else START_NOT_STICKY
+    }
+
+    private fun stopForegroundIfIdle(startId: Int? = null) {
+        if (currentDocument == null) {
+            if (isInForeground) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                isInForeground = false
+            }
+            if (startId != null) stopSelf(startId) else stopSelf()
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
@@ -314,9 +338,16 @@ class PlaybackService : MediaSessionService() {
     }
 
     private suspend fun startDocument(docId: Long, requestedIndex: Int) {
-        val doc = app.database.documentDao().getDocument(docId) ?: return
+        val doc = app.database.documentDao().getDocument(docId)
+        if (doc == null) {
+            stopForegroundIfIdle()
+            return
+        }
         val docParagraphs = app.database.documentDao().getParagraphs(docId)
-        if (docParagraphs.isEmpty()) return
+        if (docParagraphs.isEmpty()) {
+            stopForegroundIfIdle()
+            return
+        }
 
         currentDocument = doc
         paragraphs = docParagraphs
@@ -405,7 +436,7 @@ class PlaybackService : MediaSessionService() {
                 updateState {
                     it.copy(
                         isLoading = false,
-                        isPlaying = autoPlay,
+                        isPlaying = player.isPlaying,
                         engineBadge = synth.badgeLabel,
                         bufferedAheadCount = 0,
                         errorMessage = null,
@@ -535,7 +566,14 @@ class PlaybackService : MediaSessionService() {
                     val extraPauseMs = (currentPauseMs - ParagraphPausePreset.SEAMLESS.ms).coerceAtLeast(0)
                     val wasWaitingAtEnd = player.playbackState == Player.STATE_ENDED && player.playWhenReady
                     if (extraPauseMs > 0) {
-                        val pauseFile = withContext(Dispatchers.IO) { getOrCreatePauseFile(extraPauseMs) }
+                        val pauseSampleRate = withContext(Dispatchers.IO) {
+                            if (synth.file.extension.equals("wav", ignoreCase = true)) {
+                                WavWriter.readWavSampleRate(synth.file)
+                            } else {
+                                null
+                            } ?: if (synth.engineUsed == TtsEngineChoice.SUPERTONIC_OFFLINE) 22050 else 24000
+                        }
+                        val pauseFile = withContext(Dispatchers.IO) { getOrCreatePauseFile(extraPauseMs, pauseSampleRate) }
                         if (gen != queueGeneration) return@launch
                         val pauseItem = MediaItem.Builder()
                             .setMediaId(pauseMediaId(doc.id, nextIdx))
@@ -721,6 +759,7 @@ class PlaybackService : MediaSessionService() {
             if (curPos >= 0 && curPos + 1 < player.mediaItemCount) {
                 player.removeMediaItems(curPos + 1, player.mediaItemCount)
             }
+            queuedBadges.keys.retainAll { it <= currentIndex }
             queuedUpToIndex = currentIndex
             diskBufferedUpToIndex = currentIndex
             isQueueFilling = false
@@ -754,13 +793,13 @@ class PlaybackService : MediaSessionService() {
             .build()
     }
 
-    private fun getOrCreatePauseFile(extraPauseMs: Int): File {
+    private fun getOrCreatePauseFile(extraPauseMs: Int, sampleRate: Int): File {
         val clamped = extraPauseMs.coerceIn(50, 1000)
-        val file = File(cacheDir, "voxa_gap_${clamped}ms.wav")
+        val safeRate = sampleRate.coerceIn(8_000, 192_000)
+        val file = File(cacheDir, "voxa_gap_${clamped}ms_${safeRate}hz.wav")
         if (!file.exists() || file.length() <= 44L) {
-            val sampleRate = 24000
-            val samples = FloatArray((sampleRate * clamped) / 1000)
-            WavWriter.writePcm16MonoWav(samples, sampleRate, file)
+            val samples = FloatArray((safeRate * clamped) / 1000)
+            WavWriter.writePcm16MonoWav(samples, safeRate, file)
         }
         return file
     }
@@ -944,6 +983,7 @@ class PlaybackService : MediaSessionService() {
         private const val CHAPTER_DISK_PREFETCH_CAP = 80
         private const val LOW_MEMORY_PREFETCH_THRESHOLD_BYTES = 250L * 1024L * 1024L
 
+        private const val CUSTOM_ACTION_PREFIX = "com.voxareader.app.action."
         const val ACTION_PLAY_DOCUMENT = "com.voxareader.app.action.PLAY_DOCUMENT"
         const val ACTION_TOGGLE_PLAY = "com.voxareader.app.action.TOGGLE_PLAY"
         const val ACTION_PAUSE = "com.voxareader.app.action.PAUSE"
@@ -955,6 +995,8 @@ class PlaybackService : MediaSessionService() {
         const val ACTION_STOP_IF_DOCUMENT = "com.voxareader.app.action.STOP_IF_DOCUMENT"
         const val ACTION_STOP = "com.voxareader.app.action.STOP"
 
+        const val EXTRA_CALLER_TOKEN = "extra_caller_token"
+        internal val INTERNAL_CALLER_TOKEN: String = java.util.UUID.randomUUID().toString()
         const val EXTRA_DOCUMENT_ID = "extra_document_id"
         const val EXTRA_PARAGRAPH_INDEX = "extra_paragraph_index"
         const val EXTRA_SPEED = "extra_speed"

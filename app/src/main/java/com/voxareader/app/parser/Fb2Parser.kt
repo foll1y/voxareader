@@ -1,35 +1,42 @@
 package com.voxareader.app.parser
 
 import com.voxareader.app.data.db.SourceType
-import org.w3c.dom.Element
-import org.w3c.dom.Node
-import org.xml.sax.InputSource
+import org.jsoup.Jsoup
+import org.jsoup.nodes.Element
+import org.jsoup.parser.Parser
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.io.StringReader
 import java.nio.charset.Charset
 import java.util.zip.ZipInputStream
-import javax.xml.parsers.DocumentBuilderFactory
 
 object Fb2Parser {
 
+    internal const val MAX_INPUT_BYTES: Long = 80L * 1024L * 1024L
+    internal const val MAX_UNCOMPRESSED_BYTES: Long = 60L * 1024L * 1024L
+
     private val ENCODING_REGEX = Regex("encoding\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
 
-    fun parse(inputStream: InputStream, fallbackTitle: String = "Книга FB2"): ParsedDocument {
-        val rawBytes = inputStream.readBytes()
-        val xmlBytes = unwrapIfZip(rawBytes)
+    fun parse(inputStream: InputStream, fallbackTitle: String = "Книга FB2"): ParsedDocument =
+        parse(inputStream, fallbackTitle, MAX_INPUT_BYTES, MAX_UNCOMPRESSED_BYTES)
+
+    internal fun parse(
+        inputStream: InputStream,
+        fallbackTitle: String = "Книга FB2",
+        maxInputBytes: Long = MAX_INPUT_BYTES,
+        maxUncompressedBytes: Long = MAX_UNCOMPRESSED_BYTES,
+    ): ParsedDocument {
+        val rawBytes = readBounded(inputStream, maxInputBytes)
+        val xmlBytes = unwrapIfZip(rawBytes, maxUncompressedBytes)
         val xmlText = decodeXmlBytes(xmlBytes)
         val cleanedXml = stripBinaryBlocks(xmlText)
 
-        val factory = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = false
-            setFeature("http://apache.org/xml/features/disallow-doctype-decl", false)
-            setFeature("http://xml.org/sax/features/external-general-entities", false)
-            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        }
-        val builder = factory.newDocumentBuilder()
-        val doc = builder.parse(InputSource(StringReader(cleanedXml)))
-        val root = doc.documentElement
+        // Jsoup XML parser does not expand DTD entities (protects against Billion Laughs / XXE)
+        // while tolerating harmless <!DOCTYPE FictionBook> declarations found in real-world FB2 files.
+        val doc = Jsoup.parse(cleanedXml, "", Parser.xmlParser())
+        val root = doc.children().firstOrNull { it.tagName().equals("FictionBook", ignoreCase = true) }
+            ?: doc.children().firstOrNull()
+            ?: throw IllegalArgumentException("Некорректный FB2: пустой XML")
 
         val title = findNestedText(root, listOf("description", "title-info", "book-title"))
             ?.takeIf { it.isNotBlank() } ?: fallbackTitle
@@ -39,7 +46,7 @@ object Fb2Parser {
         val chapters = mutableListOf<ParsedChapter>()
 
         val bodyNodes = root.childElements("body")
-        val primaryBody = bodyNodes.firstOrNull { it.getAttribute("name").isNullOrBlank() }
+        val primaryBody = bodyNodes.firstOrNull { it.attr("name").isBlank() }
             ?: bodyNodes.firstOrNull()
 
         if (primaryBody != null) {
@@ -84,7 +91,7 @@ object Fb2Parser {
     ) {
         val nestedSections = section.childElements("section")
         val titleEl = section.childElements("title").firstOrNull()
-        val chapterTitle = titleEl?.let { normalize(it.textContent) }
+        val chapterTitle = titleEl?.let { normalize(it.text()) }
             ?.takeIf { it.isNotBlank() }
             ?: "$fallbackTitle — Глава ${chapters.size + 1}"
 
@@ -100,7 +107,7 @@ object Fb2Parser {
             val introStart = paragraphs.size
             // Emit section's own title/epigraph/intro paragraphs before descending
             for (child in section.childElements()) {
-                if (child.tagName.equals("section", ignoreCase = true)) {
+                if (child.tagName().equals("section", ignoreCase = true)) {
                     break
                 }
                 emitNode(child, chapterIdx, paragraphs)
@@ -129,21 +136,21 @@ object Fb2Parser {
         chapterIndex: Int,
         paragraphs: MutableList<ParsedParagraph>,
     ) {
-        when (el.tagName.lowercase()) {
+        when (el.tagName().lowercase()) {
             "title" -> {
-                val text = normalize(el.textContent)
+                val text = normalize(el.text())
                 if (text.isNotEmpty()) {
                     paragraphs.add(ParsedParagraph(paragraphs.size, chapterIndex, text, isHeading = true))
                 }
             }
             "subtitle" -> {
-                val text = normalize(el.textContent)
+                val text = normalize(el.text())
                 if (text.isNotEmpty()) {
                     paragraphs.add(ParsedParagraph(paragraphs.size, chapterIndex, text, isHeading = true))
                 }
             }
             "p", "text-author", "v" -> {
-                val text = normalize(el.textContent)
+                val text = normalize(el.text())
                 if (text.isNotEmpty()) {
                     paragraphs.add(ParsedParagraph(paragraphs.size, chapterIndex, text, isHeading = false))
                 }
@@ -160,13 +167,13 @@ object Fb2Parser {
         val authors = titleInfo.childElements("author")
         return authors.mapNotNull { authorEl ->
             val parts = listOfNotNull(
-                authorEl.childElements("first-name").firstOrNull()?.textContent,
-                authorEl.childElements("middle-name").firstOrNull()?.textContent,
-                authorEl.childElements("last-name").firstOrNull()?.textContent,
+                authorEl.childElements("first-name").firstOrNull()?.text(),
+                authorEl.childElements("middle-name").firstOrNull()?.text(),
+                authorEl.childElements("last-name").firstOrNull()?.text(),
             ).map { normalize(it) }.filter { it.isNotEmpty() }
             val joined = parts.joinToString(" ")
             joined.ifEmpty {
-                authorEl.childElements("nickname").firstOrNull()?.textContent?.let { normalize(it) }
+                authorEl.childElements("nickname").firstOrNull()?.text()?.let { normalize(it) }
             }
         }.filter { it.isNotEmpty() }.joinToString(", ")
     }
@@ -176,10 +183,10 @@ object Fb2Parser {
         for (tag in path) {
             current = current?.childElements(tag)?.firstOrNull() ?: return null
         }
-        return current?.textContent?.let { normalize(it) }
+        return current?.text()?.let { normalize(it) }
     }
 
-    private fun unwrapIfZip(bytes: ByteArray): ByteArray {
+    private fun unwrapIfZip(bytes: ByteArray, maxUncompressedBytes: Long): ByteArray {
         val isZip = bytes.size >= 4 &&
             bytes[0] == 0x50.toByte() &&
             bytes[1] == 0x4B.toByte() &&
@@ -191,20 +198,36 @@ object Fb2Parser {
             var entry = zis.nextEntry
             while (entry != null) {
                 if (!entry.isDirectory && entry.name.endsWith(".fb2", ignoreCase = true)) {
-                    return zis.readBytes()
+                    return readBounded(zis, maxUncompressedBytes)
                 }
                 entry = zis.nextEntry
             }
-            // Fallback: first non-directory entry
-            ZipInputStream(ByteArrayInputStream(bytes)).use { fallbackZis ->
-                var fbEntry = fallbackZis.nextEntry
-                while (fbEntry != null) {
-                    if (!fbEntry.isDirectory) return fallbackZis.readBytes()
-                    fbEntry = fallbackZis.nextEntry
-                }
+        }
+        // Fallback: first non-directory entry
+        ZipInputStream(ByteArrayInputStream(bytes)).use { fallbackZis ->
+            var fbEntry = fallbackZis.nextEntry
+            while (fbEntry != null) {
+                if (!fbEntry.isDirectory) return readBounded(fallbackZis, maxUncompressedBytes)
+                fbEntry = fallbackZis.nextEntry
             }
         }
         throw IllegalArgumentException("В архиве не найден файл FB2")
+    }
+
+    private fun readBounded(stream: InputStream, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = stream.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw IllegalArgumentException("Файл FB2 слишком большой (превышен лимит размера)")
+            }
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
     }
 
     internal fun decodeXmlBytes(bytes: ByteArray): String {
@@ -228,26 +251,44 @@ object Fb2Parser {
     }
 
     private fun stripBinaryBlocks(xml: String): String {
-        // Avoid loading huge base64 images into DOM parser memory
-        val withoutBinaries = Regex("<binary\\b[^>]*>.*?</binary>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
-            .replace(xml, "")
-        // Also normalize xml declaration encoding since input is already a decoded Java String
-        return Regex("^<\\?xml[^>]*\\?>", RegexOption.IGNORE_CASE)
-            .replace(withoutBinaries.trimStart('\uFEFF')) { "" }
+        var source = xml.trimStart('\uFEFF')
+        if (source.startsWith("<?xml", ignoreCase = true)) {
+            val declEnd = source.indexOf("?>")
+            if (declEnd != -1) {
+                source = source.substring(declEnd + 2)
+            }
+        }
+
+        val sb = StringBuilder(minOf(source.length, 64 * 1024))
+        var cursor = 0
+        while (cursor < source.length) {
+            val openIdx = source.indexOf("<binary", startIndex = cursor, ignoreCase = true)
+            if (openIdx == -1) {
+                sb.append(source, cursor, source.length)
+                break
+            }
+            val nextIdx = openIdx + "<binary".length
+            val isBinaryTag = nextIdx < source.length &&
+                (source[nextIdx].isWhitespace() || source[nextIdx] == '>' || source[nextIdx] == '/')
+            if (!isBinaryTag) {
+                sb.append(source, cursor, nextIdx)
+                cursor = nextIdx
+                continue
+            }
+            sb.append(source, cursor, openIdx)
+            val closeIdx = source.indexOf("</binary>", startIndex = nextIdx, ignoreCase = true)
+            if (closeIdx == -1) {
+                break
+            }
+            cursor = closeIdx + "</binary>".length
+        }
+        return sb.toString()
     }
 
     private fun Element.childElements(tagName: String? = null): List<Element> {
-        val nodes = childNodes
-        val result = mutableListOf<Element>()
-        for (i in 0 until nodes.length) {
-            val n = nodes.item(i)
-            if (n.nodeType == Node.ELEMENT_NODE && n is Element) {
-                if (tagName == null || n.tagName.equals(tagName, ignoreCase = true)) {
-                    result.add(n)
-                }
-            }
+        return children().filter { el ->
+            tagName == null || el.tagName().equals(tagName, ignoreCase = true)
         }
-        return result
     }
 
     private fun normalize(input: String): String = ArticleExtractor.normalizeWhitespace(input)

@@ -10,8 +10,11 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "voxareader_settings")
 
@@ -95,14 +98,24 @@ class SettingsRepository(private val context: Context) {
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
-    val settingsFlow: Flow<AppSettings> = context.dataStore.data.map { prefs ->
+    private val apiKeyStore = SecureApiKeyStore(context)
+    private val apiKeyFlow = MutableStateFlow(apiKeyStore.read())
+    private val migrationMutex = Mutex()
+    @Volatile
+    private var legacyMigrated = false
+
+    val settingsFlow: Flow<AppSettings> = combine(
+        context.dataStore.data,
+        apiKeyFlow,
+    ) { prefs, secureKey ->
         val rawLocal = prefs[Keys.LOCAL_PREFETCH_COUNT] ?: 15
+        val legacyKey = prefs[Keys.GOOGLE_API_KEY]
         AppSettings(
             ttsEngine = prefs[Keys.TTS_ENGINE]
                 ?.let { runCatching { TtsEngineChoice.valueOf(it) }.getOrNull() }
                 ?: TtsEngineChoice.EDGE,
             edgeVoiceId = prefs[Keys.EDGE_VOICE_ID] ?: "ru-RU-SvetlanaNeural",
-            googleApiKey = prefs[Keys.GOOGLE_API_KEY] ?: "",
+            googleApiKey = secureKey.ifEmpty { legacyKey.orEmpty() },
             googleVoiceId = prefs[Keys.GOOGLE_VOICE_ID] ?: "ru-RU-Chirp3-HD-Charon",
             supertonicSpeakerId = (prefs[Keys.SUPERTONIC_SPEAKER_ID] ?: 0).coerceIn(0, 9),
             supertonicSteps = (prefs[Keys.SUPERTONIC_STEPS] ?: 5).coerceIn(4, 10),
@@ -120,7 +133,33 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
-    suspend fun currentSettings(): AppSettings = settingsFlow.first()
+    private suspend fun ensureLegacyKeyMigrated() {
+        if (legacyMigrated) return
+        migrationMutex.withLock {
+            if (legacyMigrated) return
+            val prefs = context.dataStore.data.first()
+            val legacyKey = prefs[Keys.GOOGLE_API_KEY]
+            if (legacyKey != null) {
+                val trimmed = legacyKey.trim()
+                if (apiKeyFlow.value.isEmpty() && trimmed.isNotEmpty()) {
+                    apiKeyStore.write(trimmed)
+                    apiKeyFlow.value = trimmed
+                }
+                context.dataStore.edit { it.remove(Keys.GOOGLE_API_KEY) }
+            }
+            legacyMigrated = true
+        }
+    }
+
+    suspend fun currentSettings(): AppSettings {
+        ensureLegacyKeyMigrated()
+        return settingsFlow.first()
+    }
+
+    suspend fun getGoogleApiKey(): String {
+        ensureLegacyKeyMigrated()
+        return apiKeyFlow.value
+    }
 
     suspend fun setTtsEngine(engine: TtsEngineChoice) {
         context.dataStore.edit { it[Keys.TTS_ENGINE] = engine.name }
@@ -131,7 +170,11 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setGoogleApiKey(apiKey: String) {
-        context.dataStore.edit { it[Keys.GOOGLE_API_KEY] = apiKey.trim() }
+        val trimmed = apiKey.trim()
+        apiKeyStore.write(trimmed)
+        apiKeyFlow.value = trimmed
+        context.dataStore.edit { it.remove(Keys.GOOGLE_API_KEY) }
+        legacyMigrated = true
     }
 
     suspend fun setGoogleVoiceId(voiceId: String) {

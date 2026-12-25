@@ -651,10 +651,10 @@ fun SettingsScreen(
             // Cache
             SectionCard(title = "Аудиокэш и бэкап") {
                 val mb = SettingsFormatters.formatMegabytes(cacheBytes)
-                Text("Занято аудиокэшем: $mb МБ")
+                Text("Занято аудиокэшем: $mb МБ (лимит 512 МБ, автоочистка старых)")
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Android Auto Backup автоматически сохраняет библиотеку, позиции и закладки (аудиокэш и модели исключены, чтобы уложиться в лимит 25 МБ). Ручной бэкап сохраняет все тексты, позиции, закладки и словарь произношения без API-ключа Google Cloud.",
+                    "Android Auto Backup автоматически сохраняет библиотеку, позиции и закладки (аудиокэш, модели и API-ключ Google Cloud исключены). Ручной бэкап сохраняет все тексты, позиции, закладки и словарь произношения без API-ключа Google Cloud.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

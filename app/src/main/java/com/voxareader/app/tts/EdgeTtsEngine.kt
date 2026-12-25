@@ -44,9 +44,7 @@ class EdgeTtsEngine(
                 throw IllegalArgumentException("Пустой текст для синтеза")
             }
 
-            outputFile.parentFile?.mkdirs()
-            val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
-            try {
+            com.voxareader.app.util.AtomicFileWriter.writeAtomically(outputFile) { tempFile ->
                 FileOutputStream(tempFile).use { fos ->
                     for (chunk in chunks) {
                         val mp3Bytes = synthesizeChunkWithRetry(chunk, resolvedVoice)
@@ -57,18 +55,6 @@ class EdgeTtsEngine(
                     }
                     fos.flush()
                 }
-                if (tempFile.length() == 0L) {
-                    throw IOException("Не удалось записать MP3-файл")
-                }
-                if (outputFile.exists()) outputFile.delete()
-                if (!tempFile.renameTo(outputFile)) {
-                    tempFile.copyTo(outputFile, overwrite = true)
-                    tempFile.delete()
-                }
-                outputFile
-            } catch (e: Throwable) {
-                tempFile.delete()
-                throw e
             }
         }
     }

@@ -115,6 +115,7 @@ fun PronunciationScreen(
                                 toAdd.size
                             }
                             val msg = if (added > 0) {
+                                app.playbackController.refreshQueue(restartCurrent = true)
                                 "Добавлено базовых правил: $added"
                             } else {
                                 "Все базовые правила уже добавлены"
@@ -199,6 +200,7 @@ fun PronunciationScreen(
                             withContext(Dispatchers.IO) {
                                 app.database.pronunciationRuleDao().insertAll(TextPreprocessor.defaultRules())
                             }
+                            app.playbackController.refreshQueue(restartCurrent = true)
                             snackbarHostState.showSnackbar("Базовый набор добавлен")
                         }
                     }) {
@@ -240,8 +242,11 @@ fun PronunciationScreen(
                                 Switch(
                                     checked = rule.enabled,
                                     onCheckedChange = { enabled ->
-                                        scope.launch(Dispatchers.IO) {
-                                            app.database.pronunciationRuleDao().update(rule.copy(enabled = enabled))
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) {
+                                                app.database.pronunciationRuleDao().update(rule.copy(enabled = enabled))
+                                            }
+                                            app.playbackController.refreshQueue(restartCurrent = true)
                                         }
                                     },
                                 )
@@ -252,8 +257,11 @@ fun PronunciationScreen(
                                     Icon(Icons.Rounded.Edit, contentDescription = "Изменить")
                                 }
                                 IconButton(onClick = {
-                                    scope.launch(Dispatchers.IO) {
-                                        app.database.pronunciationRuleDao().deleteById(rule.id)
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            app.database.pronunciationRuleDao().deleteById(rule.id)
+                                        }
+                                        app.playbackController.refreshQueue(restartCurrent = true)
                                     }
                                 }) {
                                     Icon(Icons.Rounded.DeleteOutline, contentDescription = "Удалить")
@@ -313,22 +321,25 @@ fun PronunciationScreen(
                         showDialog = false
                         val trimmedPattern = pattern.trim()
                         val trimmedReplacement = replacement
-                        scope.launch(Dispatchers.IO) {
-                            val entity = (current ?: PronunciationRuleEntity(
-                                pattern = trimmedPattern,
-                                replacement = trimmedReplacement,
-                                isRegex = isRegex,
-                                enabled = true,
-                            )).copy(
-                                pattern = trimmedPattern,
-                                replacement = trimmedReplacement,
-                                isRegex = isRegex,
-                            )
-                            if (current == null) {
-                                app.database.pronunciationRuleDao().insert(entity)
-                            } else {
-                                app.database.pronunciationRuleDao().update(entity)
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                val entity = (current ?: PronunciationRuleEntity(
+                                    pattern = trimmedPattern,
+                                    replacement = trimmedReplacement,
+                                    isRegex = isRegex,
+                                    enabled = true,
+                                )).copy(
+                                    pattern = trimmedPattern,
+                                    replacement = trimmedReplacement,
+                                    isRegex = isRegex,
+                                )
+                                if (current == null) {
+                                    app.database.pronunciationRuleDao().insert(entity)
+                                } else {
+                                    app.database.pronunciationRuleDao().update(entity)
+                                }
                             }
+                            app.playbackController.refreshQueue(restartCurrent = true)
                         }
                     },
                     enabled = pattern.isNotBlank() && regexValid,
@@ -395,6 +406,9 @@ fun PronunciationScreen(
                         Triple(toInsert.size, updatedCount, skippedCount)
                     }
 
+                    if (added > 0 || updated > 0) {
+                        app.playbackController.refreshQueue(restartCurrent = true)
+                    }
                     val parts = buildList {
                         if (added > 0) add("добавлено: $added")
                         if (updated > 0) add("обновлено: $updated")

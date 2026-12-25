@@ -57,11 +57,9 @@ class AndroidSystemTtsEngine(private val context: Context) : TtsEngine {
                     engine.setSpeechRate(1.0f)
                 }
 
-                outputFile.parentFile?.mkdirs()
-                val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
                 val utteranceId = UUID.randomUUID().toString()
 
-                try {
+                com.voxareader.app.util.AtomicFileWriter.writeAtomically(outputFile) { tempFile ->
                     suspendCancellableCoroutine<Unit> { cont ->
                         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                             override fun onStart(id: String?) = Unit
@@ -92,19 +90,6 @@ class AndroidSystemTtsEngine(private val context: Context) : TtsEngine {
                             engine.stop()
                         }
                     }
-
-                    if (!tempFile.exists() || tempFile.length() == 0L) {
-                        throw IOException("Системный TTS создал пустой файл")
-                    }
-                    if (outputFile.exists()) outputFile.delete()
-                    if (!tempFile.renameTo(outputFile)) {
-                        tempFile.copyTo(outputFile, overwrite = true)
-                        tempFile.delete()
-                    }
-                    outputFile
-                } catch (e: Throwable) {
-                    tempFile.delete()
-                    throw e
                 }
             }
         }

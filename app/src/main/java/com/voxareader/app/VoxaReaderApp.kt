@@ -57,12 +57,6 @@ class VoxaReaderApp : Application() {
     lateinit var audioDownloadManager: AudioDownloadManager
         private set
 
-    @Volatile
-    private var cachedGoogleApiKey: String = ""
-
-    @Volatile
-    private var cachedSupertonicSteps: Int = 5
-
     override fun onCreate() {
         super.onCreate()
         CrashLogManager.install(this)
@@ -71,20 +65,15 @@ class VoxaReaderApp : Application() {
         audioCacheManager = AudioCacheManager(File(filesDir, "audio_cache"))
         webArticleImporter = WebArticleImporter()
 
-        appScope.launch {
-            settingsRepository.settingsFlow.collect { s ->
-                cachedGoogleApiKey = s.googleApiKey
-                cachedSupertonicSteps = s.supertonicSteps
-            }
-        }
-
         edgeTtsEngine = EdgeTtsEngine()
-        googleCloudTtsEngine = GoogleCloudTtsEngine(apiKeyProvider = { cachedGoogleApiKey })
+        googleCloudTtsEngine = GoogleCloudTtsEngine(
+            apiKeyProvider = { settingsRepository.getGoogleApiKey() },
+        )
         systemTtsEngine = AndroidSystemTtsEngine(this)
         supertonicModelManager = SupertonicModelManager(File(filesDir, "models/supertonic-3"))
         supertonicOfflineTtsEngine = SupertonicOfflineTtsEngine(
             modelManager = supertonicModelManager,
-            numStepsProvider = { cachedSupertonicSteps },
+            numStepsProvider = { settingsRepository.currentSettings().supertonicSteps },
         )
 
         ttsOrchestrator = TtsOrchestrator(
@@ -97,6 +86,12 @@ class VoxaReaderApp : Application() {
             isSupertonicReady = { supertonicModelManager.isModelReady() },
             settingsProvider = { settingsRepository.currentSettings() },
             rulesProvider = { database.pronunciationRuleDao().getEnabledRules() },
+            onCacheEvicted = { evictedDocIds ->
+                val dao = database.documentDao()
+                for (evictedId in evictedDocIds) {
+                    dao.updateAudioCachedCount(evictedId, audioCacheManager.countCachedParagraphs(evictedId))
+                }
+            },
         )
 
         playbackController = PlaybackController(this)
@@ -105,6 +100,14 @@ class VoxaReaderApp : Application() {
             cacheManager = audioCacheManager,
             ttsOrchestrator = ttsOrchestrator,
         )
+
+        appScope.launch {
+            val evicted = audioCacheManager.evictIfNeeded()
+            val dao = database.documentDao()
+            for (evictedId in evicted) {
+                dao.updateAudioCachedCount(evictedId, audioCacheManager.countCachedParagraphs(evictedId))
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {

@@ -14,7 +14,7 @@ import java.io.IOException
 
 class SupertonicOfflineTtsEngine(
     private val modelManager: SupertonicModelManager,
-    private val numStepsProvider: () -> Int = { 5 },
+    private val numStepsProvider: suspend () -> Int = { 5 },
 ) : TtsEngine {
 
     override val engineType: TtsEngineChoice = TtsEngineChoice.SUPERTONIC_OFFLINE
@@ -95,48 +95,40 @@ class SupertonicOfflineTtsEngine(
                     extra = mapOf("lang" to lang),
                 )
 
-                outputFile.parentFile?.mkdirs()
-                val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
-                var writer: WavWriter.StreamingWavFileWriter? = null
-                try {
-                    for ((idx, chunk) in chunks.withIndex()) {
-                        val audio = engine.generateWithConfig(text = chunk, config = genConfig)
-                        if (audio.samples.isEmpty()) {
-                            throw IOException("Supertonic 3 вернул пустое аудио")
+                com.voxareader.app.util.AtomicFileWriter.writeAtomically(outputFile) { tempFile ->
+                    var writer: WavWriter.StreamingWavFileWriter? = null
+                    try {
+                        for ((idx, chunk) in chunks.withIndex()) {
+                            val audio = engine.generateWithConfig(text = chunk, config = genConfig)
+                            if (audio.samples.isEmpty()) {
+                                throw IOException("Supertonic 3 вернул пустое аудио")
+                            }
+                            val trimmedChunk = WavWriter.trimSilence(
+                                samples = audio.samples,
+                                sampleRate = audio.sampleRate,
+                                padStartMs = if (idx == 0) 25 else 15,
+                                padEndMs = if (idx == chunks.lastIndex) 55 else 25,
+                            )
+                            val (downsampled, outRate) = WavWriter.downsampleTo22050(trimmedChunk, audio.sampleRate)
+                            if (outRate <= 0) {
+                                throw IOException("Некорректная частота дискретизации Supertonic 3")
+                            }
+                            val activeWriter = writer ?: WavWriter.StreamingWavFileWriter(tempFile, outRate).also {
+                                writer = it
+                            }
+                            if (idx > 0) {
+                                activeWriter.writeSilenceMs(90)
+                            }
+                            activeWriter.writeSamples(downsampled)
                         }
-                        val trimmedChunk = WavWriter.trimSilence(
-                            samples = audio.samples,
-                            sampleRate = audio.sampleRate,
-                            padStartMs = if (idx == 0) 25 else 15,
-                            padEndMs = if (idx == chunks.lastIndex) 55 else 25,
-                        )
-                        val (downsampled, outRate) = WavWriter.downsampleTo22050(trimmedChunk, audio.sampleRate)
-                        if (outRate <= 0) {
-                            throw IOException("Некорректная частота дискретизации Supertonic 3")
-                        }
-                        val activeWriter = writer ?: WavWriter.StreamingWavFileWriter(tempFile, outRate).also {
-                            writer = it
-                        }
-                        if (idx > 0) {
-                            activeWriter.writeSilenceMs(90)
-                        }
-                        activeWriter.writeSamples(downsampled)
+                        val finalWriter = writer ?: throw IOException("Supertonic 3 не сгенерировал аудио")
+                        finalWriter.finish()
+                        writer = null
+                        generationsSinceLoad++
+                    } catch (e: Throwable) {
+                        runCatching { writer?.close() }
+                        throw e
                     }
-                    val finalWriter = writer ?: throw IOException("Supertonic 3 не сгенерировал аудио")
-                    finalWriter.finish()
-                    writer = null
-                    generationsSinceLoad++
-
-                    if (outputFile.exists()) outputFile.delete()
-                    if (!tempFile.renameTo(outputFile)) {
-                        tempFile.copyTo(outputFile, overwrite = true)
-                        tempFile.delete()
-                    }
-                    outputFile
-                } catch (e: Throwable) {
-                    runCatching { writer?.close() }
-                    tempFile.delete()
-                    throw e
                 }
             }
         }

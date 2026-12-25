@@ -59,4 +59,18 @@ class SupertonicArchiveExtractorTest {
         }
         return out.toByteArray()
     }
+
+    @Test
+    fun verifiesSha256DigestAccurately() {
+        val file = java.io.File.createTempFile("supertonic-sha-", ".bin")
+        try {
+            file.writeBytes("voxareader-sha256-test".toByteArray(Charsets.UTF_8))
+            val expected = SupertonicModelManager.sha256Hex(file.inputStream())
+            assertTrue(SupertonicModelManager.verifySha256(file, expected.uppercase()))
+            assertTrue(!SupertonicModelManager.verifySha256(file, "0".repeat(64)))
+            assertEquals(64, expected.length)
+        } finally {
+            file.delete()
+        }
+    }
 }

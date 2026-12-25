@@ -10,77 +10,90 @@ class PlaybackController(private val context: Context) {
     val state: StateFlow<PlaybackUiState> = PlaybackService.playbackState
 
     fun playDocument(documentId: Long, paragraphIndex: Int) {
-        val intent = Intent(context, PlaybackService::class.java).apply {
-            action = PlaybackService.ACTION_PLAY_DOCUMENT
+        val intent = createIntent(PlaybackService.ACTION_PLAY_DOCUMENT).apply {
             putExtra(PlaybackService.EXTRA_DOCUMENT_ID, documentId)
             putExtra(PlaybackService.EXTRA_PARAGRAPH_INDEX, paragraphIndex)
         }
-        ContextCompat.startForegroundService(context, intent)
+        runCatching {
+            ContextCompat.startForegroundService(context, intent)
+        }
     }
 
     fun togglePlayPause(fallbackDocumentId: Long? = null, fallbackParagraphIndex: Int = 0) {
         val current = state.value
-        if (current.documentId == null && fallbackDocumentId != null) {
-            playDocument(fallbackDocumentId, fallbackParagraphIndex)
+        if (current.documentId == null) {
+            if (fallbackDocumentId != null) {
+                playDocument(fallbackDocumentId, fallbackParagraphIndex)
+            }
             return
         }
         sendAction(PlaybackService.ACTION_TOGGLE_PLAY)
     }
 
     fun pause() {
+        if (state.value.documentId == null) return
         sendAction(PlaybackService.ACTION_PAUSE)
     }
 
     fun nextParagraph() {
+        if (state.value.documentId == null) return
         sendAction(PlaybackService.ACTION_NEXT)
     }
 
     fun previousParagraph() {
+        if (state.value.documentId == null) return
         sendAction(PlaybackService.ACTION_PREV)
     }
 
     fun setSpeed(speed: Float) {
-        val intent = Intent(context, PlaybackService::class.java).apply {
-            action = PlaybackService.ACTION_SET_SPEED
+        val intent = createIntent(PlaybackService.ACTION_SET_SPEED).apply {
             putExtra(PlaybackService.EXTRA_SPEED, speed)
         }
-        context.startService(intent)
+        startServiceSafely(intent)
     }
 
     fun setSleepTimer(option: SleepTimerOption) {
-        val intent = Intent(context, PlaybackService::class.java).apply {
-            action = PlaybackService.ACTION_SET_SLEEP_TIMER
+        if (state.value.documentId == null) return
+        val intent = createIntent(PlaybackService.ACTION_SET_SLEEP_TIMER).apply {
             putExtra(PlaybackService.EXTRA_SLEEP_TIMER_OPTION, option.name)
         }
-        context.startService(intent)
+        startServiceSafely(intent)
     }
 
     fun refreshQueue(restartCurrent: Boolean) {
         if (state.value.documentId == null) return
-        val intent = Intent(context, PlaybackService::class.java).apply {
-            action = PlaybackService.ACTION_REFRESH_QUEUE
+        val intent = createIntent(PlaybackService.ACTION_REFRESH_QUEUE).apply {
             putExtra(PlaybackService.EXTRA_RESTART_CURRENT, restartCurrent)
         }
-        context.startService(intent)
+        startServiceSafely(intent)
     }
 
     fun stopIfDocument(documentId: Long) {
         if (state.value.documentId != documentId) return
-        val intent = Intent(context, PlaybackService::class.java).apply {
-            action = PlaybackService.ACTION_STOP_IF_DOCUMENT
+        val intent = createIntent(PlaybackService.ACTION_STOP_IF_DOCUMENT).apply {
             putExtra(PlaybackService.EXTRA_DOCUMENT_ID, documentId)
         }
-        context.startService(intent)
+        startServiceSafely(intent)
     }
 
     fun stop() {
+        if (state.value.documentId == null) return
         sendAction(PlaybackService.ACTION_STOP)
     }
 
-    private fun sendAction(action: String) {
-        val intent = Intent(context, PlaybackService::class.java).apply {
+    private fun createIntent(action: String): Intent =
+        Intent(context, PlaybackService::class.java).apply {
             this.action = action
+            putExtra(PlaybackService.EXTRA_CALLER_TOKEN, PlaybackService.INTERNAL_CALLER_TOKEN)
         }
-        context.startService(intent)
+
+    private fun sendAction(action: String) {
+        startServiceSafely(createIntent(action))
+    }
+
+    private fun startServiceSafely(intent: Intent) {
+        runCatching {
+            context.startService(intent)
+        }
     }
 }

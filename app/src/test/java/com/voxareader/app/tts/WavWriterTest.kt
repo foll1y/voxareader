@@ -117,4 +117,20 @@ class WavWriterTest {
             tmp.delete()
         }
     }
+
+    @Test
+    fun readsSampleRateFromWavHeaderAndRejectsInvalidFiles() {
+        val wav22k = java.io.File.createTempFile("voxa-rate22-", ".wav")
+        val badFile = java.io.File.createTempFile("voxa-ratebad-", ".bin")
+        try {
+            WavWriter.writePcm16MonoWav(floatArrayOf(0.1f, -0.1f), 22050, wav22k)
+            badFile.writeBytes("not a wav file at all, just text payload!".toByteArray(Charsets.UTF_8))
+
+            assertEquals(22050, WavWriter.readWavSampleRate(wav22k))
+            assertEquals(null, WavWriter.readWavSampleRate(badFile))
+        } finally {
+            wav22k.delete()
+            badFile.delete()
+        }
+    }
 }

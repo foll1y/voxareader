@@ -20,6 +20,22 @@ object WavWriter {
         return outputFile
     }
 
+    fun readWavSampleRate(file: File): Int? {
+        if (!file.exists() || !file.isFile || file.length() < 28L) return null
+        val header = ByteArray(28)
+        val read = runCatching {
+            file.inputStream().use { it.read(header) }
+        }.getOrNull() ?: return null
+        if (read < 28) return null
+        val riff = header[0] == 'R'.code.toByte() && header[1] == 'I'.code.toByte() &&
+            header[2] == 'F'.code.toByte() && header[3] == 'F'.code.toByte()
+        val wave = header[8] == 'W'.code.toByte() && header[9] == 'A'.code.toByte() &&
+            header[10] == 'V'.code.toByte() && header[11] == 'E'.code.toByte()
+        if (!riff || !wave) return null
+        val rate = ByteBuffer.wrap(header, 24, 4).order(ByteOrder.LITTLE_ENDIAN).int
+        return rate.takeIf { it in 8_000..192_000 }
+    }
+
     fun encodePcm16MonoWav(samples: FloatArray, sampleRate: Int): ByteArray {
         require(sampleRate > 0) { "Invalid sampleRate: $sampleRate" }
         val dataSize = samples.size * 2

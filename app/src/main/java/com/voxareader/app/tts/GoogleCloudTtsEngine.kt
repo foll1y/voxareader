@@ -18,7 +18,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 class GoogleCloudTtsEngine(
-    private val apiKeyProvider: () -> String,
+    private val apiKeyProvider: suspend () -> String,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -30,6 +30,14 @@ class GoogleCloudTtsEngine(
 
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    internal fun buildSynthesizeRequest(apiKey: String, bodyString: String): Request {
+        return Request.Builder()
+            .url(SYNTHESIZE_ENDPOINT)
+            .header("X-Goog-Api-Key", apiKey)
+            .post(bodyString.toRequestBody(jsonMediaType))
+            .build()
+    }
 
     override suspend fun synthesizeToFile(
         text: String,
@@ -50,9 +58,7 @@ class GoogleCloudTtsEngine(
                 throw IllegalArgumentException("Пустой текст для синтеза")
             }
 
-            outputFile.parentFile?.mkdirs()
-            val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
-            try {
+            com.voxareader.app.util.AtomicFileWriter.writeAtomically(outputFile) { tempFile ->
                 FileOutputStream(tempFile).use { fos ->
                     for (chunk in chunks) {
                         val payload = SynthesizeRequest(
@@ -61,10 +67,7 @@ class GoogleCloudTtsEngine(
                             audioConfig = AudioConfig(audioEncoding = "MP3", speakingRate = 1.0),
                         )
                         val bodyString = json.encodeToString(SynthesizeRequest.serializer(), payload)
-                        val request = Request.Builder()
-                            .url("https://texttospeech.googleapis.com/v1/text:synthesize?key=$apiKey")
-                            .post(bodyString.toRequestBody(jsonMediaType))
-                            .build()
+                        val request = buildSynthesizeRequest(apiKey, bodyString)
 
                         httpClient.newCall(request).execute().use { response ->
                             val rawResp = response.body?.string().orEmpty()
@@ -81,17 +84,12 @@ class GoogleCloudTtsEngine(
                     }
                     fos.flush()
                 }
-                if (outputFile.exists()) outputFile.delete()
-                if (!tempFile.renameTo(outputFile)) {
-                    tempFile.copyTo(outputFile, overwrite = true)
-                    tempFile.delete()
-                }
-                outputFile
-            } catch (e: Throwable) {
-                tempFile.delete()
-                throw e
             }
         }
+    }
+
+    companion object {
+        internal const val SYNTHESIZE_ENDPOINT = "https://texttospeech.googleapis.com/v1/text:synthesize"
     }
 
     @Serializable

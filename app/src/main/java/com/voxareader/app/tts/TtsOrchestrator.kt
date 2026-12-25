@@ -28,6 +28,7 @@ class TtsOrchestrator(
     private val settingsProvider: suspend () -> AppSettings,
     private val rulesProvider: suspend () -> List<PronunciationRuleEntity> = { emptyList() },
     private val synthesisScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val onCacheEvicted: (suspend (Set<Long>) -> Unit)? = null,
 ) {
 
     private class InFlightEntry(
@@ -83,15 +84,15 @@ class TtsOrchestrator(
         val preferredVoiceKey = voiceKeyForEngine(preferredEngine)
         val preferredExt = engineInstance(preferredEngine)?.fileExtension ?: "mp3"
 
-        // 1. Exact cache hit for currently configured engine & voice
-        cacheManager.findExact(docId, paragraphIndex, preferredEngine, preferredVoiceKey, preferredExt)?.let { cached ->
+        // 1. Exact cache hit for currently configured engine, voice & prepared text
+        cacheManager.findExact(docId, paragraphIndex, preferredEngine, preferredVoiceKey, preparedText, preferredExt)?.let { cached ->
             val label = "Кэш (${shortLabel(preferredEngine)})"
             _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
             return Result.success(SynthesisResult(cached, preferredEngine, fromCache = true, badgeLabel = label))
         }
 
-        // 2. Deduplicate concurrent synthesis for the exact same paragraph & voice
-        val inFlightKey = "$docId:$paragraphIndex:${preferredEngine.name}:$preferredVoiceKey:${preparedText.hashCode()}"
+        // 2. Deduplicate concurrent synthesis for the exact same paragraph, voice & prepared text
+        val inFlightKey = "$docId:$paragraphIndex:${preferredEngine.name}:$preferredVoiceKey:${cacheManager.shortHash(preparedText)}"
         val entry = synchronized(inFlightLock) {
             val existing = inFlightTasks[inFlightKey]
             if (existing != null && existing.task.isActive) {
@@ -154,7 +155,7 @@ class TtsOrchestrator(
         val preferredExt = engineInstance(preferredEngine)?.fileExtension ?: "mp3"
 
         // Re-check cache right inside task in case a sibling finished before we started
-        cacheManager.findExact(docId, paragraphIndex, preferredEngine, preferredVoiceKey, preferredExt)?.let { cached ->
+        cacheManager.findExact(docId, paragraphIndex, preferredEngine, preferredVoiceKey, preparedText, preferredExt)?.let { cached ->
             val label = "Кэш (${shortLabel(preferredEngine)})"
             _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
             return Result.success(SynthesisResult(cached, preferredEngine, fromCache = true, badgeLabel = label))
@@ -162,9 +163,9 @@ class TtsOrchestrator(
 
         val online = isNetworkAvailable()
 
-        // If offline and any higher-quality cached audio exists for this paragraph, use it immediately
+        // If offline and any higher-quality cached audio exists matching current preparedText, use it immediately
         if (!online) {
-            cacheManager.findAnyForParagraph(docId, paragraphIndex)?.let { (cached, cachedEngine) ->
+            cacheManager.findAnyForParagraph(docId, paragraphIndex, preparedText)?.let { (cached, cachedEngine) ->
                 val label = "Кэш (${shortLabel(cachedEngine)})"
                 _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
                 return Result.success(SynthesisResult(cached, cachedEngine, fromCache = true, badgeLabel = label))
@@ -174,8 +175,8 @@ class TtsOrchestrator(
         // Build ordered execution chain
         val chain = buildExecutionChain(preferredEngine, online, settings.autoOfflineFallback)
         if (chain.isEmpty()) {
-            // Also check any fallback cache even if online preferred engine unavailable
-            cacheManager.findAnyForParagraph(docId, paragraphIndex)?.let { (cached, cachedEngine) ->
+            // Also check any fallback cache matching current preparedText even if online preferred engine unavailable
+            cacheManager.findAnyForParagraph(docId, paragraphIndex, preparedText)?.let { (cached, cachedEngine) ->
                 val label = "Кэш (${shortLabel(cachedEngine)})"
                 _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
                 return Result.success(SynthesisResult(cached, cachedEngine, fromCache = true, badgeLabel = label))
@@ -189,10 +190,10 @@ class TtsOrchestrator(
         for ((index, candidate) in chain.withIndex()) {
             val engine = engineInstance(candidate) ?: continue
             val voiceKey = voiceKeyForEngine(candidate)
-            val target = cacheManager.targetFile(docId, paragraphIndex, candidate, voiceKey, engine.fileExtension)
+            val target = cacheManager.targetFile(docId, paragraphIndex, candidate, voiceKey, preparedText, engine.fileExtension)
 
             // Check cache for this fallback candidate too
-            cacheManager.findExact(docId, paragraphIndex, candidate, voiceKey, engine.fileExtension)?.let { cached ->
+            cacheManager.findExact(docId, paragraphIndex, candidate, voiceKey, preparedText, engine.fileExtension)?.let { cached ->
                 val isFallback = index > 0 || candidate != preferredEngine
                 val label = "Кэш (${shortLabel(candidate)})"
                 _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = isFallback)
@@ -213,12 +214,18 @@ class TtsOrchestrator(
                 engine.synthesizeToFile(preparedText, language, voiceId, target)
             }
             if (result.isSuccess) {
+                val outFile = result.getOrThrow()
+                cacheManager.removeStaleVariants(docId, paragraphIndex, candidate, voiceKey, outFile)
+                val evicted = cacheManager.evictIfNeeded(protectedDocId = docId)
+                if (evicted.isNotEmpty()) {
+                    onCacheEvicted?.invoke(evicted)
+                }
                 val isFallback = candidate != preferredEngine
                 val label = if (isFallback) "${shortLabel(candidate)} (резерв)" else shortLabel(candidate)
                 _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = isFallback)
                 return Result.success(
                     SynthesisResult(
-                        file = result.getOrThrow(),
+                        file = outFile,
                         engineUsed = candidate,
                         fromCache = false,
                         badgeLabel = label,

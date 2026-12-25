@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
-    <!-- Strict allowlist: only DB and DataStore are backed up/transferred; audio_cache/ and models/ are excluded automatically. -->
+    <!-- Strict allowlist: only DB and non-secret DataStore preferences are backed up/transferred; audio_cache/, models/, and API keys (noBackupFilesDir) are excluded. -->
     <cloud-backup>
         <include domain="database" path="." />
         <include domain="file" path="datastore/" />

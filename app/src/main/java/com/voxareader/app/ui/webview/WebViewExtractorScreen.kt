@@ -97,24 +97,26 @@ fun WebViewExtractorScreen(
 
     fun extractFullArticle() {
         val wv = webViewRef ?: return
-        wv.evaluateJavascript("(function(){return document.documentElement ? document.documentElement.outerHTML : '';})()") { jsHtml ->
-            val html = decodeJsString(jsHtml)
-            if (html.isBlank()) {
+        wv.evaluateJavascript(WebViewPageExtractor.EXTRACT_PAGE_JS) { jsResult ->
+            val payload = WebViewPageExtractor.decodePayload(jsResult)
+            if (payload.html.isBlank() && payload.text.isBlank()) {
                 scope.launch { snackbarHostState.showSnackbar("Страница ещё не загрузилась") }
                 return@evaluateJavascript
             }
             scope.launch {
                 val parsed = withContext(Dispatchers.Default) {
-                    ArticleExtractor.extractFromHtml(
-                        html = html,
+                    WebViewPageExtractor.extractDocument(
+                        html = payload.html,
+                        innerText = payload.text,
                         url = currentUrl,
                         fallbackTitle = currentTitle.takeIf { it.isNotBlank() },
-                    ).document ?: ArticleExtractor.extractFromPlainText(
-                        rawText = html,
-                        title = currentTitle.takeIf { it.isNotBlank() },
-                        sourceUrl = currentUrl,
-                        sourceType = SourceType.ARTICLE,
                     )
+                }
+                if (parsed == null) {
+                    snackbarHostState.showSnackbar(
+                        "Не удалось извлечь текст статьи. Подождите загрузки или выделите текст вручную и нажмите «Выделенное»",
+                    )
+                    return@launch
                 }
                 val id = withContext(Dispatchers.IO) { app.saveParsedDocument(parsed) }
                 onDocumentSaved(id)
