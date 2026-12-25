@@ -138,6 +138,7 @@ private fun VoxaNavGraph(
                     navController.navigate("webview?url=$encoded")
                 },
                 onOpenSettings = { navController.navigate("settings") },
+                onRequestNotificationPermission = onRequestNotificationPermission,
             )
         }
         composable(
@@ -149,6 +150,7 @@ private fun VoxaNavGraph(
                 app = app,
                 documentId = docId,
                 onBack = { navController.popBackStack() },
+                onOpenSettings = { navController.navigate("settings") },
                 onRequestNotificationPermission = onRequestNotificationPermission,
             )
         }

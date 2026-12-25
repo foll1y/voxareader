@@ -90,4 +90,53 @@ object WavWriter {
         }
         return merged
     }
+
+    fun trimSilence(
+        samples: FloatArray,
+        sampleRate: Int,
+        threshold: Float = 0.008f,
+        padStartMs: Int = 25,
+        padEndMs: Int = 55,
+        fadeMs: Int = 5,
+    ): FloatArray {
+        if (samples.isEmpty()) return FloatArray(0)
+        var firstActive = -1
+        for (i in samples.indices) {
+            val s = samples[i]
+            if (!s.isNaN() && kotlin.math.abs(s) >= threshold) {
+                firstActive = i
+                break
+            }
+        }
+        if (firstActive == -1) return samples.copyOf()
+
+        var lastActive = firstActive
+        for (i in samples.lastIndex downTo firstActive) {
+            val s = samples[i]
+            if (!s.isNaN() && kotlin.math.abs(s) >= threshold) {
+                lastActive = i
+                break
+            }
+        }
+
+        val start = (firstActive - (sampleRate * padStartMs) / 1000).coerceAtLeast(0)
+        val endExclusive = (lastActive + 1 + (sampleRate * padEndMs) / 1000).coerceAtMost(samples.size)
+        val result = samples.copyOfRange(start, endExclusive)
+
+        val fadeSamples = ((sampleRate * fadeMs) / 1000).coerceAtMost(result.size / 4)
+        if (fadeSamples > 0) {
+            if (start > 0) {
+                for (i in 0 until fadeSamples) {
+                    result[i] = result[i] * (i.toFloat() / fadeSamples.toFloat())
+                }
+            }
+            if (endExclusive < samples.size) {
+                for (i in 0 until fadeSamples) {
+                    val idx = result.lastIndex - i
+                    result[idx] = result[idx] * (i.toFloat() / fadeSamples.toFloat())
+                }
+            }
+        }
+        return result
+    }
 }

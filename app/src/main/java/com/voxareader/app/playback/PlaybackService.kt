@@ -28,6 +28,8 @@ import com.voxareader.app.R
 import com.voxareader.app.VoxaReaderApp
 import com.voxareader.app.data.db.DocumentEntity
 import com.voxareader.app.data.db.ParagraphEntity
+import com.voxareader.app.data.prefs.ParagraphPausePreset
+import com.voxareader.app.tts.WavWriter
 import com.voxareader.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +41,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class SleepTimerOption(val label: String, val minutes: Int?) {
     OFF("Выкл", null),
@@ -77,9 +81,15 @@ class PlaybackService : MediaSessionService() {
     private var paragraphs: List<ParagraphEntity> = emptyList()
     private var currentIndex: Int = 0
     private var currentSpeed: Float = 1.0f
+    private var currentPauseMs: Int = ParagraphPausePreset.SEAMLESS.ms
+
+    private var queueGeneration: Long = 0L
+    private var activeFillGen: Long = -1L
+    private var queuedUpToIndex: Int = -1
+    private val queuedBadges = mutableMapOf<Int, String>()
 
     private var playJob: Job? = null
-    private var prefetchJob: Job? = null
+    private var queueFillJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var endOfChapterStopIndex: Int? = null
 
@@ -88,11 +98,47 @@ class PlaybackService : MediaSessionService() {
             updateState { it.copy(isPlaying = isPlaying) }
         }
 
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val doc = currentDocument ?: return
+            val parsed = parseParagraphMediaId(mediaItem?.mediaId) ?: return
+            if (parsed.first != doc.id) return
+            val newIndex = parsed.second.coerceIn(0, (paragraphs.size - 1).coerceAtLeast(0))
+            val paragraph = paragraphs.getOrNull(newIndex) ?: return
+
+            if (newIndex != currentIndex) {
+                currentIndex = newIndex
+                updateState {
+                    it.copy(
+                        documentId = doc.id,
+                        documentTitle = doc.title,
+                        chapterIndex = paragraph.chapterIndex,
+                        paragraphIndex = newIndex,
+                        totalParagraphs = paragraphs.size,
+                        isLoading = false,
+                        engineBadge = queuedBadges[newIndex] ?: it.engineBadge,
+                        errorMessage = null,
+                    )
+                }
+                serviceScope.launch(Dispatchers.IO) {
+                    app.database.documentDao().updateProgress(
+                        documentId = doc.id,
+                        paragraphIndex = newIndex,
+                        chapterIndex = paragraph.chapterIndex,
+                    )
+                }
+            }
+
+            // Trim old played items so ExoPlayer timeline stays small
+            val curPos = player.currentMediaItemIndex
+            if (curPos > 12) {
+                player.removeMediaItems(0, curPos - 4)
+            }
+            ensureQueueFilled(queueGeneration)
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED && currentDocument != null) {
-                serviceScope.launch {
-                    handleParagraphCompleted()
-                }
+                handlePlaybackEnded()
             }
         }
 
@@ -147,6 +193,7 @@ class PlaybackService : MediaSessionService() {
         serviceScope.launch {
             val settings = app.settingsRepository.currentSettings()
             currentSpeed = settings.playbackSpeed
+            currentPauseMs = settings.paragraphPauseMs
             player.playbackParameters = PlaybackParameters(currentSpeed)
             updateState { it.copy(speed = currentSpeed) }
         }
@@ -175,7 +222,7 @@ class PlaybackService : MediaSessionService() {
                     player.play()
                 } else {
                     if (currentDocument?.id == null) return START_STICKY
-                    playParagraph(currentIndex)
+                    playFromParagraph(currentIndex)
                 }
             }
             ACTION_PAUSE -> player.pause()
@@ -191,6 +238,10 @@ class PlaybackService : MediaSessionService() {
                     ?: SleepTimerOption.OFF
                 setSleepTimer(option)
             }
+            ACTION_REFRESH_QUEUE -> {
+                val restartCurrent = intent.getBooleanExtra(EXTRA_RESTART_CURRENT, false)
+                refreshQueue(restartCurrent)
+            }
             ACTION_STOP -> {
                 stopPlayback()
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -203,9 +254,12 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onDestroy() {
+        queueGeneration++
         playJob?.cancel()
-        prefetchJob?.cancel()
+        queueFillJob?.cancel()
         sleepTimerJob?.cancel()
+        queuedBadges.clear()
+        queuedUpToIndex = -1
         player.removeListener(playerListener)
         mediaSession?.release()
         mediaSession = null
@@ -228,12 +282,13 @@ class PlaybackService : MediaSessionService() {
 
         val settings = app.settingsRepository.currentSettings()
         currentSpeed = settings.playbackSpeed
+        currentPauseMs = settings.paragraphPauseMs
         player.playbackParameters = PlaybackParameters(currentSpeed)
 
-        playParagraph(clamped)
+        playFromParagraph(clamped)
     }
 
-    private fun playParagraph(index: Int) {
+    private fun playFromParagraph(index: Int, autoPlay: Boolean = true) {
         val doc = currentDocument ?: return
         if (paragraphs.isEmpty()) return
         val clamped = index.coerceIn(0, paragraphs.lastIndex)
@@ -241,7 +296,12 @@ class PlaybackService : MediaSessionService() {
         val paragraph = paragraphs[clamped]
 
         playJob?.cancel()
-        prefetchJob?.cancel()
+        queueFillJob?.cancel()
+        queueGeneration++
+        val gen = queueGeneration
+        activeFillGen = -1L
+        queuedBadges.clear()
+        queuedUpToIndex = -1
 
         updateState {
             it.copy(
@@ -264,34 +324,34 @@ class PlaybackService : MediaSessionService() {
         }
 
         playJob = serviceScope.launch {
+            val settings = app.settingsRepository.currentSettings()
+            currentPauseMs = settings.paragraphPauseMs
+
             val result = app.ttsOrchestrator.getOrSynthesize(
                 docId = doc.id,
                 paragraphIndex = clamped,
                 rawText = paragraph.text,
                 language = doc.language,
             )
+            if (gen != queueGeneration) return@launch
+
             result.onSuccess { synth ->
-                val metadata = MediaMetadata.Builder()
-                    .setTitle(doc.title)
-                    .setArtist("Абзац ${clamped + 1} из ${paragraphs.size} • ${synth.badgeLabel}")
-                    .setAlbumTitle(doc.author.ifBlank { "VoxaReader" })
-                    .build()
-                val mediaItem = MediaItem.Builder()
-                    .setMediaId("${doc.id}:$clamped")
-                    .setUri(Uri.fromFile(synth.file))
-                    .setMediaMetadata(metadata)
-                    .build()
+                val mediaItem = buildParagraphMediaItem(doc, clamped, synth.badgeLabel, synth.file)
+                queuedBadges[clamped] = synth.badgeLabel
+                queuedUpToIndex = clamped
 
                 player.volume = 1.0f
                 player.setMediaItem(mediaItem)
                 player.playbackParameters = PlaybackParameters(currentSpeed)
                 player.prepare()
-                player.play()
+                if (autoPlay) {
+                    player.play()
+                }
 
                 updateState {
                     it.copy(
                         isLoading = false,
-                        isPlaying = true,
+                        isPlaying = autoPlay,
                         engineBadge = synth.badgeLabel,
                         errorMessage = null,
                     )
@@ -303,7 +363,7 @@ class PlaybackService : MediaSessionService() {
                     app.database.documentDao().updateAudioCachedCount(doc.id, count)
                 }
 
-                schedulePrefetch(doc, clamped)
+                ensureQueueFilled(gen)
             }.onFailure { err ->
                 updateState {
                     it.copy(
@@ -316,48 +376,179 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    private fun schedulePrefetch(doc: DocumentEntity, fromIndex: Int) {
-        prefetchJob?.cancel()
-        prefetchJob = serviceScope.launch(Dispatchers.IO) {
-            val prefetchCount = app.settingsRepository.currentSettings().prefetchCount
-            for (offset in 1..prefetchCount) {
-                val nextIdx = fromIndex + offset
-                if (nextIdx >= paragraphs.size) break
+    private fun ensureQueueFilled(gen: Long) {
+        val doc = currentDocument ?: return
+        if (gen != queueGeneration) return
+        if (queueFillJob?.isActive == true && activeFillGen == gen) return
+
+        activeFillGen = gen
+        queueFillJob = serviceScope.launch {
+            while (gen == queueGeneration) {
+                val settings = app.settingsRepository.currentSettings()
+                currentPauseMs = settings.paragraphPauseMs
+                val lookAhead = settings.prefetchCount.coerceIn(2, 6)
+                val targetUpTo = (currentIndex + lookAhead).coerceAtMost(paragraphs.lastIndex)
+                val nextIdx = queuedUpToIndex + 1
+
+                if (nextIdx > targetUpTo || nextIdx >= paragraphs.size) break
+                val stopCh = endOfChapterStopIndex
+                if (stopCh != null && paragraphs[nextIdx].chapterIndex != stopCh) break
+
                 val nextParagraph = paragraphs[nextIdx]
-                app.ttsOrchestrator.getOrSynthesize(
+                val result = app.ttsOrchestrator.getOrSynthesize(
                     docId = doc.id,
                     paragraphIndex = nextIdx,
                     rawText = nextParagraph.text,
                     language = doc.language,
                 )
+                if (gen != queueGeneration) return@launch
+
+                val synth = result.getOrElse { err ->
+                    if (player.playbackState == Player.STATE_ENDED && nextIdx == currentIndex + 1) {
+                        updateState {
+                            it.copy(
+                                isLoading = false,
+                                isPlaying = false,
+                                errorMessage = err.message ?: "Не удалось озвучить следующий абзац",
+                            )
+                        }
+                    }
+                    return@launch
+                }
+
+                // Append pause WAV only when user chooses SHORT/NORMAL; SEAMLESS (100ms) is pure 0ms transition
+                val extraPauseMs = (currentPauseMs - ParagraphPausePreset.SEAMLESS.ms).coerceAtLeast(0)
+                val wasWaitingAtEnd = player.playbackState == Player.STATE_ENDED && player.playWhenReady
+                if (extraPauseMs > 0) {
+                    val pauseFile = withContext(Dispatchers.IO) { getOrCreatePauseFile(extraPauseMs) }
+                    if (gen != queueGeneration) return@launch
+                    val pauseItem = MediaItem.Builder()
+                        .setMediaId(pauseMediaId(doc.id, nextIdx))
+                        .setUri(Uri.fromFile(pauseFile))
+                        .build()
+                    player.addMediaItem(pauseItem)
+                }
+
+                val mediaItem = buildParagraphMediaItem(doc, nextIdx, synth.badgeLabel, synth.file)
+                queuedBadges[nextIdx] = synth.badgeLabel
+                val paragraphItemIndex = player.mediaItemCount
+                player.addMediaItem(mediaItem)
+                queuedUpToIndex = nextIdx
+
+                if (wasWaitingAtEnd) {
+                    player.seekTo(paragraphItemIndex, 0L)
+                    player.prepare()
+                    player.play()
+                }
+
+                serviceScope.launch(Dispatchers.IO) {
+                    val count = app.audioCacheManager.countCachedParagraphs(doc.id)
+                    app.database.documentDao().updateAudioCachedCount(doc.id, count)
+                }
             }
         }
     }
 
-    private suspend fun handleParagraphCompleted() {
-        val doc = currentDocument ?: return
+    private fun handlePlaybackEnded() {
         val stopChapterIdx = endOfChapterStopIndex
         val currentParagraph = paragraphs.getOrNull(currentIndex)
         val nextIndex = currentIndex + 1
 
         if (nextIndex >= paragraphs.size) {
-            updateState { it.copy(isPlaying = false, sleepTimerOption = SleepTimerOption.OFF, sleepSecondsRemaining = null) }
+            updateState {
+                it.copy(
+                    isPlaying = false,
+                    isLoading = false,
+                    sleepTimerOption = SleepTimerOption.OFF,
+                    sleepSecondsRemaining = null,
+                )
+            }
             endOfChapterStopIndex = null
             return
         }
         val nextParagraph = paragraphs[nextIndex]
         if (stopChapterIdx != null && currentParagraph != null && nextParagraph.chapterIndex != stopChapterIdx) {
             endOfChapterStopIndex = null
-            updateState { it.copy(isPlaying = false, sleepTimerOption = SleepTimerOption.OFF, sleepSecondsRemaining = null) }
+            updateState {
+                it.copy(
+                    isPlaying = false,
+                    isLoading = false,
+                    sleepTimerOption = SleepTimerOption.OFF,
+                    sleepSecondsRemaining = null,
+                )
+            }
             return
         }
-        playParagraph(nextIndex)
+
+        if (queueFillJob?.isActive == true) {
+            updateState { it.copy(isLoading = true) }
+        } else {
+            playFromParagraph(nextIndex)
+        }
+    }
+
+    private fun refreshQueue(restartCurrent: Boolean) {
+        if (currentDocument == null || paragraphs.isEmpty()) return
+        if (restartCurrent) {
+            val shouldPlay = player.isPlaying || player.playWhenReady
+            playFromParagraph(currentIndex, autoPlay = shouldPlay)
+        } else {
+            queueFillJob?.cancel()
+            queueGeneration++
+            activeFillGen = -1L
+            val curPos = player.currentMediaItemIndex
+            if (curPos >= 0 && curPos + 1 < player.mediaItemCount) {
+                player.removeMediaItems(curPos + 1, player.mediaItemCount)
+            }
+            queuedUpToIndex = currentIndex
+            ensureQueueFilled(queueGeneration)
+        }
+    }
+
+    private fun buildParagraphMediaItem(
+        doc: DocumentEntity,
+        paragraphIndex: Int,
+        badgeLabel: String,
+        file: File,
+    ): MediaItem {
+        val metadata = MediaMetadata.Builder()
+            .setTitle(doc.title)
+            .setArtist("Абзац ${paragraphIndex + 1} из ${paragraphs.size} • $badgeLabel")
+            .setAlbumTitle(doc.author.ifBlank { "VoxaReader" })
+            .build()
+        return MediaItem.Builder()
+            .setMediaId(paragraphMediaId(doc.id, paragraphIndex))
+            .setUri(Uri.fromFile(file))
+            .setMediaMetadata(metadata)
+            .build()
+    }
+
+    private fun getOrCreatePauseFile(extraPauseMs: Int): File {
+        val clamped = extraPauseMs.coerceIn(50, 1000)
+        val file = File(cacheDir, "voxa_gap_${clamped}ms.wav")
+        if (!file.exists() || file.length() <= 44L) {
+            val sampleRate = 24000
+            val samples = FloatArray((sampleRate * clamped) / 1000)
+            WavWriter.writePcm16MonoWav(samples, sampleRate, file)
+        }
+        return file
     }
 
     private fun skipBy(delta: Int) {
+        val doc = currentDocument ?: return
         if (paragraphs.isEmpty()) return
         val target = (currentIndex + delta).coerceIn(0, paragraphs.lastIndex)
-        playParagraph(target)
+        val targetMediaId = paragraphMediaId(doc.id, target)
+        for (i in 0 until player.mediaItemCount) {
+            if (player.getMediaItemAt(i).mediaId == targetMediaId) {
+                player.seekTo(i, 0L)
+                if (!player.isPlaying) {
+                    player.play()
+                }
+                return
+            }
+        }
+        playFromParagraph(target)
     }
 
     private fun setSpeed(speed: Float) {
@@ -375,10 +566,14 @@ class PlaybackService : MediaSessionService() {
             SleepTimerOption.OFF -> {
                 player.volume = 1.0f
                 updateState { it.copy(sleepTimerOption = option, sleepSecondsRemaining = null) }
+                ensureQueueFilled(queueGeneration)
             }
             SleepTimerOption.END_OF_CHAPTER -> {
                 val chapterIdx = paragraphs.getOrNull(currentIndex)?.chapterIndex
                 endOfChapterStopIndex = chapterIdx
+                if (chapterIdx != null) {
+                    trimQueuedItemsAfterChapter(chapterIdx)
+                }
                 player.volume = 1.0f
                 updateState { it.copy(sleepTimerOption = option, sleepSecondsRemaining = null) }
             }
@@ -409,10 +604,37 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    private fun trimQueuedItemsAfterChapter(chapterIdx: Int) {
+        val curPos = player.currentMediaItemIndex
+        var removeFrom = -1
+        for (i in (curPos + 1).coerceAtLeast(0) until player.mediaItemCount) {
+            val id = player.getMediaItemAt(i).mediaId
+            val nextIdx = parseParagraphMediaId(id)?.second
+                ?: id.takeIf { it.startsWith("pause:") }?.substringAfterLast(':')?.toIntOrNull()
+            if (nextIdx != null && paragraphs.getOrNull(nextIdx)?.chapterIndex != chapterIdx) {
+                removeFrom = i
+                break
+            }
+        }
+        if (removeFrom >= 0) {
+            player.removeMediaItems(removeFrom, player.mediaItemCount)
+            var lastIdx = currentIndex
+            for (i in 0 until player.mediaItemCount) {
+                val p = parseParagraphMediaId(player.getMediaItemAt(i).mediaId)?.second
+                if (p != null && p > lastIdx) lastIdx = p
+            }
+            queuedUpToIndex = lastIdx
+        }
+    }
+
     private fun stopPlayback() {
+        queueGeneration++
+        activeFillGen = -1L
         playJob?.cancel()
-        prefetchJob?.cancel()
+        queueFillJob?.cancel()
         sleepTimerJob?.cancel()
+        queuedBadges.clear()
+        queuedUpToIndex = -1
         player.stop()
         player.clearMediaItems()
         updateState {
@@ -492,12 +714,28 @@ class PlaybackService : MediaSessionService() {
         const val ACTION_PREV = "com.voxareader.app.action.PREV"
         const val ACTION_SET_SPEED = "com.voxareader.app.action.SET_SPEED"
         const val ACTION_SET_SLEEP_TIMER = "com.voxareader.app.action.SET_SLEEP_TIMER"
+        const val ACTION_REFRESH_QUEUE = "com.voxareader.app.action.REFRESH_QUEUE"
         const val ACTION_STOP = "com.voxareader.app.action.STOP"
 
         const val EXTRA_DOCUMENT_ID = "extra_document_id"
         const val EXTRA_PARAGRAPH_INDEX = "extra_paragraph_index"
         const val EXTRA_SPEED = "extra_speed"
         const val EXTRA_SLEEP_TIMER_OPTION = "extra_sleep_timer_option"
+        const val EXTRA_RESTART_CURRENT = "extra_restart_current"
+
+        fun paragraphMediaId(docId: Long, paragraphIndex: Int): String = "p:$docId:$paragraphIndex"
+
+        fun pauseMediaId(docId: Long, nextParagraphIndex: Int): String = "pause:$docId:$nextParagraphIndex"
+
+        fun parseParagraphMediaId(mediaId: String?): Pair<Long, Int>? {
+            if (mediaId == null || !mediaId.startsWith("p:")) return null
+            val parts = mediaId.split(':')
+            if (parts.size != 3) return null
+            val docId = parts[1].toLongOrNull() ?: return null
+            val paragraphIdx = parts[2].toIntOrNull() ?: return null
+            if (docId < 0L || paragraphIdx < 0) return null
+            return docId to paragraphIdx
+        }
 
         private val _playbackState = MutableStateFlow(PlaybackUiState())
         val playbackState: StateFlow<PlaybackUiState> = _playbackState.asStateFlow()

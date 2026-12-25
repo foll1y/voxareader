@@ -44,4 +44,35 @@ class WavWriterTest {
         assertTrue((2 until 12).all { merged[it] == 0f })
         assertEquals(0.6f, merged[14], 0.0001f)
     }
+
+    @Test
+    fun trimsLeadingAndTrailingSilenceWithPadding() {
+        val sampleRate = 1000
+        val leading = FloatArray(100) { 0.001f }
+        val speech = FloatArray(50) { 0.4f }
+        val trailing = FloatArray(100) { 0.002f }
+        val input = leading + speech + trailing
+
+        val trimmed = WavWriter.trimSilence(
+            samples = input,
+            sampleRate = sampleRate,
+            threshold = 0.008f,
+            padStartMs = 10,
+            padEndMs = 20,
+            fadeMs = 2,
+        )
+        // start = 100 - 10 = 90, endExclusive = 150 + 20 = 170 => length 80
+        assertEquals(80, trimmed.size)
+        // Fade-in starts at 0 and speech middle remains untouched
+        assertEquals(0f, trimmed[0], 0.0001f)
+        assertEquals(0.4f, trimmed[35], 0.0001f)
+        assertEquals(0f, trimmed.last(), 0.0001f)
+    }
+
+    @Test
+    fun preservesAllSilentAudioWithoutReturningEmpty() {
+        val silent = FloatArray(60) { 0.001f }
+        val trimmed = WavWriter.trimSilence(silent, sampleRate = 1000, threshold = 0.008f)
+        assertEquals(60, trimmed.size)
+    }
 }

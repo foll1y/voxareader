@@ -85,17 +85,25 @@ class SupertonicOfflineTtsEngine(
                         throw IOException("Supertonic 3 вернул пустое аудио")
                     }
                     sampleRate = audio.sampleRate
-                    sampleArrays.add(audio.samples)
+                    sampleArrays.add(
+                        WavWriter.trimSilence(
+                            samples = audio.samples,
+                            sampleRate = sampleRate,
+                            padStartMs = 20,
+                            padEndMs = 30,
+                        ),
+                    )
                 }
                 if (sampleRate <= 0) {
                     throw IOException("Некорректная частота дискретизации Supertonic 3")
                 }
 
-                val merged = WavWriter.concatWithSilence(sampleArrays, sampleRate, silenceMs = 180)
+                val merged = WavWriter.concatWithSilence(sampleArrays, sampleRate, silenceMs = 90)
+                val trimmed = WavWriter.trimSilence(merged, sampleRate, padStartMs = 25, padEndMs = 55)
                 outputFile.parentFile?.mkdirs()
                 val tempFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
                 try {
-                    WavWriter.writePcm16MonoWav(merged, sampleRate, tempFile)
+                    WavWriter.writePcm16MonoWav(trimmed, sampleRate, tempFile)
                     if (outputFile.exists()) outputFile.delete()
                     if (!tempFile.renameTo(outputFile)) {
                         tempFile.copyTo(outputFile, overwrite = true)

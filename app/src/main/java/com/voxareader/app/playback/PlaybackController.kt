@@ -55,6 +55,15 @@ class PlaybackController(private val context: Context) {
         context.startService(intent)
     }
 
+    fun refreshQueue(restartCurrent: Boolean) {
+        if (state.value.documentId == null) return
+        val intent = Intent(context, PlaybackService::class.java).apply {
+            action = PlaybackService.ACTION_REFRESH_QUEUE
+            putExtra(PlaybackService.EXTRA_RESTART_CURRENT, restartCurrent)
+        }
+        context.startService(intent)
+    }
+
     fun stop() {
         sendAction(PlaybackService.ACTION_STOP)
     }

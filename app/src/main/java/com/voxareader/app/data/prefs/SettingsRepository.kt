@@ -28,6 +28,25 @@ enum class ThemeMode(val displayName: String) {
     LIGHT("Светлая"),
 }
 
+enum class ParagraphPausePreset(
+    val ms: Int,
+    val label: String,
+    val shortLabel: String,
+) {
+    SEAMLESS(100, "Бесшовно", "0.1 с"),
+    SHORT(250, "Короткая", "0.25 с"),
+    NORMAL(450, "Обычная", "0.45 с"),
+    ;
+
+    companion object {
+        fun fromMs(ms: Int): ParagraphPausePreset = when {
+            ms <= 160 -> SEAMLESS
+            ms <= 340 -> SHORT
+            else -> NORMAL
+        }
+    }
+}
+
 data class AppSettings(
     val ttsEngine: TtsEngineChoice = TtsEngineChoice.EDGE,
     val edgeVoiceId: String = "ru-RU-SvetlanaNeural",
@@ -37,7 +56,9 @@ data class AppSettings(
     val supertonicSteps: Int = 5,
     val autoOfflineFallback: Boolean = true,
     val playbackSpeed: Float = 1.0f,
-    val prefetchCount: Int = 2,
+    val prefetchCount: Int = 3,
+    val paragraphPauseMs: Int = ParagraphPausePreset.SEAMLESS.ms,
+    val focusReadingDimming: Boolean = true,
     val readerFontSizeSp: Int = 18,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
 )
@@ -54,6 +75,8 @@ class SettingsRepository(private val context: Context) {
         val AUTO_OFFLINE_FALLBACK = booleanPreferencesKey("auto_offline_fallback")
         val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
         val PREFETCH_COUNT = intPreferencesKey("prefetch_count")
+        val PARAGRAPH_PAUSE_MS = intPreferencesKey("paragraph_pause_ms")
+        val FOCUS_READING_DIMMING = booleanPreferencesKey("focus_reading_dimming")
         val READER_FONT_SIZE_SP = intPreferencesKey("reader_font_size_sp")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
@@ -70,7 +93,10 @@ class SettingsRepository(private val context: Context) {
             supertonicSteps = (prefs[Keys.SUPERTONIC_STEPS] ?: 5).coerceIn(4, 10),
             autoOfflineFallback = prefs[Keys.AUTO_OFFLINE_FALLBACK] ?: true,
             playbackSpeed = (prefs[Keys.PLAYBACK_SPEED] ?: 1.0f).coerceIn(0.6f, 2.5f),
-            prefetchCount = (prefs[Keys.PREFETCH_COUNT] ?: 2).coerceIn(1, 5),
+            prefetchCount = (prefs[Keys.PREFETCH_COUNT] ?: 3).coerceIn(1, 6),
+            paragraphPauseMs = (prefs[Keys.PARAGRAPH_PAUSE_MS] ?: ParagraphPausePreset.SEAMLESS.ms)
+                .coerceIn(0, 1000),
+            focusReadingDimming = prefs[Keys.FOCUS_READING_DIMMING] ?: true,
             readerFontSizeSp = (prefs[Keys.READER_FONT_SIZE_SP] ?: 18).coerceIn(13, 28),
             themeMode = prefs[Keys.THEME_MODE]
                 ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
@@ -113,7 +139,15 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun setPrefetchCount(count: Int) {
-        context.dataStore.edit { it[Keys.PREFETCH_COUNT] = count.coerceIn(1, 5) }
+        context.dataStore.edit { it[Keys.PREFETCH_COUNT] = count.coerceIn(1, 6) }
+    }
+
+    suspend fun setParagraphPauseMs(pauseMs: Int) {
+        context.dataStore.edit { it[Keys.PARAGRAPH_PAUSE_MS] = pauseMs.coerceIn(0, 1000) }
+    }
+
+    suspend fun setFocusReadingDimming(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.FOCUS_READING_DIMMING] = enabled }
     }
 
     suspend fun setReaderFontSizeSp(sizeSp: Int) {

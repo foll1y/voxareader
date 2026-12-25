@@ -4,6 +4,7 @@ import android.media.MediaPlayer
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -67,10 +70,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voxareader.app.VoxaReaderApp
 import com.voxareader.app.data.backup.BackupManager
 import com.voxareader.app.data.prefs.AppSettings
+import com.voxareader.app.data.prefs.ParagraphPausePreset
 import com.voxareader.app.data.prefs.ThemeMode
 import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.tts.ModelDownloadState
 import com.voxareader.app.tts.VoiceCatalog
+import com.voxareader.app.ui.theme.voxaColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -216,14 +221,22 @@ fun SettingsScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
-                                scope.launch { app.settingsRepository.setTtsEngine(engine) }
+                                scope.launch {
+                                    app.settingsRepository.setTtsEngine(engine)
+                                    app.playbackController.refreshQueue(restartCurrent = true)
+                                }
                             }
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(
                             selected = settings.ttsEngine == engine,
-                            onClick = { scope.launch { app.settingsRepository.setTtsEngine(engine) } },
+                            onClick = {
+                                scope.launch {
+                                    app.settingsRepository.setTtsEngine(engine)
+                                    app.playbackController.refreshQueue(restartCurrent = true)
+                                }
+                            },
                         )
                         Text(engine.displayName, style = MaterialTheme.typography.bodyLarge)
                     }
@@ -313,6 +326,9 @@ fun SettingsScreen(
                             onValueChange = {
                                 scope.launch { app.settingsRepository.setSupertonicSpeakerId(it.toInt()) }
                             },
+                            onValueChangeFinished = {
+                                app.playbackController.refreshQueue(restartCurrent = true)
+                            },
                             valueRange = 0f..9f,
                             steps = 8,
                         )
@@ -324,7 +340,12 @@ fun SettingsScreen(
                             listOf(5, 8).forEach { st ->
                                 FilterChip(
                                     selected = settings.supertonicSteps == st,
-                                    onClick = { scope.launch { app.settingsRepository.setSupertonicSteps(st) } },
+                                    onClick = {
+                                        scope.launch {
+                                            app.settingsRepository.setSupertonicSteps(st)
+                                            app.playbackController.refreshQueue(restartCurrent = true)
+                                        }
+                                    },
                                     label = { Text(if (st == 5) "5 (быстро)" else "8 (качество)") },
                                 )
                             }
@@ -368,13 +389,23 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { scope.launch { app.settingsRepository.setEdgeVoiceId(voice.id) } }
+                            .clickable {
+                                scope.launch {
+                                    app.settingsRepository.setEdgeVoiceId(voice.id)
+                                    app.playbackController.refreshQueue(restartCurrent = true)
+                                }
+                            }
                             .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(
                             selected = settings.edgeVoiceId == voice.id,
-                            onClick = { scope.launch { app.settingsRepository.setEdgeVoiceId(voice.id) } },
+                            onClick = {
+                                scope.launch {
+                                    app.settingsRepository.setEdgeVoiceId(voice.id)
+                                    app.playbackController.refreshQueue(restartCurrent = true)
+                                }
+                            },
                         )
                         Text(voice.label)
                     }
@@ -405,13 +436,23 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { scope.launch { app.settingsRepository.setGoogleVoiceId(voice.id) } }
+                            .clickable {
+                                scope.launch {
+                                    app.settingsRepository.setGoogleVoiceId(voice.id)
+                                    app.playbackController.refreshQueue(restartCurrent = true)
+                                }
+                            }
                             .padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         RadioButton(
                             selected = settings.googleVoiceId == voice.id,
-                            onClick = { scope.launch { app.settingsRepository.setGoogleVoiceId(voice.id) } },
+                            onClick = {
+                                scope.launch {
+                                    app.settingsRepository.setGoogleVoiceId(voice.id)
+                                    app.playbackController.refreshQueue(restartCurrent = true)
+                                }
+                            },
                         )
                         Text(voice.label, style = MaterialTheme.typography.bodyMedium)
                     }
@@ -419,7 +460,12 @@ fun SettingsScreen(
             }
 
             // Dictionary
-            Card(modifier = Modifier.fillMaxWidth()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
+            ) {
                 ListItem(
                     headlineContent = { Text("Словарь произношения и ударений") },
                     supportingContent = { Text("Замены аббревиатур и сложных слов перед озвучкой") },
@@ -439,6 +485,78 @@ fun SettingsScreen(
                     steps = 14,
                 )
                 Spacer(Modifier.height(8.dp))
+                Text("Пауза между абзацами", style = MaterialTheme.typography.bodyMedium)
+                val activePausePreset = ParagraphPausePreset.fromMs(settings.paragraphPauseMs)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ParagraphPausePreset.entries.forEach { preset ->
+                        val selected = activePausePreset == preset
+                        androidx.compose.material3.Surface(
+                            onClick = {
+                                scope.launch {
+                                    app.settingsRepository.setParagraphPauseMs(preset.ms)
+                                    app.playbackController.refreshQueue(restartCurrent = false)
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) {
+                                MaterialTheme.voxaColors.accentSoft
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                            },
+                            border = BorderStroke(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.voxaColors.glassBorder
+                                },
+                            ),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text(
+                                    text = preset.label,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = preset.shortLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Приглушать неактивные абзацы", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            "Фокус-режим: выделяет текущий абзац ярче остальных",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = settings.focusReadingDimming,
+                        onCheckedChange = { scope.launch { app.settingsRepository.setFocusReadingDimming(it) } },
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
                 Text("Тема приложения", style = MaterialTheme.typography.bodyMedium)
                 Row(
                     modifier = Modifier.padding(top = 6.dp),
@@ -505,7 +623,12 @@ private fun SectionCard(
     title: String,
     content: @Composable () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
+    ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
                 text = title,

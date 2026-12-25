@@ -4,6 +4,12 @@ import com.voxareader.app.data.db.PronunciationRuleEntity
 import com.voxareader.app.data.prefs.AppSettings
 import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.parser.TextPreprocessor
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -19,10 +25,14 @@ class TtsOrchestrator(
     private val isSupertonicReady: () -> Boolean = { false },
     private val settingsProvider: suspend () -> AppSettings,
     private val rulesProvider: suspend () -> List<PronunciationRuleEntity> = { emptyList() },
+    private val synthesisScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
 
     private val _engineStatus = MutableStateFlow<PlaybackEngineStatus>(PlaybackEngineStatus.Idle)
     val engineStatus: StateFlow<PlaybackEngineStatus> = _engineStatus.asStateFlow()
+
+    private val inFlightLock = Any()
+    private val inFlightTasks = HashMap<String, Deferred<Result<SynthesisResult>>>()
 
     suspend fun getOrSynthesize(
         docId: Long,
@@ -41,7 +51,7 @@ class TtsOrchestrator(
             when (eng) {
                 TtsEngineChoice.EDGE -> VoiceCatalog.resolveEdgeVoice(settings.edgeVoiceId, language)
                 TtsEngineChoice.GOOGLE_CLOUD -> VoiceCatalog.resolveGoogleVoice(settings.googleVoiceId, language)
-                TtsEngineChoice.SUPERTONIC_OFFLINE -> "s${settings.supertonicSpeakerId}_st${settings.supertonicSteps}_$language"
+                TtsEngineChoice.SUPERTONIC_OFFLINE -> "s${settings.supertonicSpeakerId}_st${settings.supertonicSteps}_${language}_t2"
                 TtsEngineChoice.SYSTEM_ANDROID -> "sys_$language"
             }
         }
@@ -57,9 +67,63 @@ class TtsOrchestrator(
             return Result.success(SynthesisResult(cached, preferredEngine, fromCache = true, badgeLabel = label))
         }
 
+        // 2. Deduplicate concurrent synthesis for the exact same paragraph & voice
+        val inFlightKey = "$docId:$paragraphIndex:${preferredEngine.name}:$preferredVoiceKey:${preparedText.hashCode()}"
+        val deferred = synchronized(inFlightLock) {
+            val existing = inFlightTasks[inFlightKey]
+            if (existing != null && existing.isActive) {
+                existing
+            } else {
+                lateinit var task: Deferred<Result<SynthesisResult>>
+                task = synthesisScope.async(start = CoroutineStart.LAZY) {
+                    try {
+                        synthesizeInternal(
+                            docId = docId,
+                            paragraphIndex = paragraphIndex,
+                            preparedText = preparedText,
+                            language = language,
+                            settings = settings,
+                            preferredEngine = preferredEngine,
+                            voiceKeyForEngine = voiceKeyForEngine,
+                        )
+                    } finally {
+                        synchronized(inFlightLock) {
+                            if (inFlightTasks[inFlightKey] === task) {
+                                inFlightTasks.remove(inFlightKey)
+                            }
+                        }
+                    }
+                }
+                inFlightTasks[inFlightKey] = task
+                task
+            }
+        }
+        deferred.start()
+        return deferred.await()
+    }
+
+    private suspend fun synthesizeInternal(
+        docId: Long,
+        paragraphIndex: Int,
+        preparedText: String,
+        language: String,
+        settings: AppSettings,
+        preferredEngine: TtsEngineChoice,
+        voiceKeyForEngine: (TtsEngineChoice) -> String,
+    ): Result<SynthesisResult> {
+        val preferredVoiceKey = voiceKeyForEngine(preferredEngine)
+        val preferredExt = engineInstance(preferredEngine)?.fileExtension ?: "mp3"
+
+        // Re-check cache right inside task in case a sibling finished before we started
+        cacheManager.findExact(docId, paragraphIndex, preferredEngine, preferredVoiceKey, preferredExt)?.let { cached ->
+            val label = "Кэш (${shortLabel(preferredEngine)})"
+            _engineStatus.value = PlaybackEngineStatus.Active(label, isFallback = false)
+            return Result.success(SynthesisResult(cached, preferredEngine, fromCache = true, badgeLabel = label))
+        }
+
         val online = isNetworkAvailable()
 
-        // 2. If offline and any higher-quality cached audio exists for this paragraph, use it immediately
+        // If offline and any higher-quality cached audio exists for this paragraph, use it immediately
         if (!online) {
             cacheManager.findAnyForParagraph(docId, paragraphIndex)?.let { (cached, cachedEngine) ->
                 val label = "Кэш (${shortLabel(cachedEngine)})"
@@ -68,7 +132,7 @@ class TtsOrchestrator(
             }
         }
 
-        // 3. Build ordered execution chain
+        // Build ordered execution chain
         val chain = buildExecutionChain(preferredEngine, online, settings.autoOfflineFallback)
         if (chain.isEmpty()) {
             // Also check any fallback cache even if online preferred engine unavailable
