@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.media3.common.AudioAttributes
@@ -18,6 +19,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
@@ -63,6 +65,7 @@ data class PlaybackUiState(
     val sleepSecondsRemaining: Long? = null,
 )
 
+@OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -208,6 +211,7 @@ class PlaybackService : MediaSessionService() {
         mediaSession = null
         player.release()
         serviceScope.cancel()
+        app.supertonicOfflineTtsEngine.releaseBlocking()
         super.onDestroy()
     }
 

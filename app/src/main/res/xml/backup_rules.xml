@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
+    <!-- Strict allowlist: only DB and DataStore are backed up; audio_cache/ and models/ are excluded automatically. -->
     <include domain="database" path="." />
     <include domain="file" path="datastore/" />
-    <exclude domain="file" path="audio_cache/" />
-    <exclude domain="file" path="models/" />
-    <exclude domain="file" path="tmp/" />
 </full-backup-content>

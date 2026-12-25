@@ -182,8 +182,10 @@ private fun VoxaNavGraph(
             )
         }
         composable("pronunciation") {
-            // Replaced in Stage 3
-            androidx.compose.material3.Text("Словарь произношения будет добавлен на следующем этапе")
+            com.voxareader.app.ui.pronunciation.PronunciationScreen(
+                app = app,
+                onBack = { navController.popBackStack() },
+            )
         }
     }
 }

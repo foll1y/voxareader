@@ -1,6 +1,9 @@
 package com.voxareader.app.ui.settings
 
 import android.media.MediaPlayer
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -20,6 +23,8 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material3.Button
@@ -60,6 +65,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.voxareader.app.VoxaReaderApp
+import com.voxareader.app.data.backup.BackupManager
 import com.voxareader.app.data.prefs.AppSettings
 import com.voxareader.app.data.prefs.ThemeMode
 import com.voxareader.app.data.prefs.TtsEngineChoice
@@ -89,6 +95,50 @@ fun SettingsScreen(
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var isTestingVoice by remember { mutableStateOf(false) }
     var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = BackupManager.exportJson(app.database)
+                    val out = context.contentResolver.openOutputStream(uri)
+                        ?: throw IllegalStateException("Не удалось открыть файл для записи")
+                    out.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                }
+            }
+            res.onSuccess {
+                snackbarHostState.showSnackbar("Бэкап экспортирован")
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar("Ошибка экспорта: ${err.message ?: "неизвестная ошибка"}")
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    val input = context.contentResolver.openInputStream(uri)
+                        ?: throw IllegalStateException("Не удалось открыть файл бэкапа")
+                    val rawJson = input.use { it.readBytes().toString(Charsets.UTF_8) }
+                    BackupManager.importJson(app.database, rawJson)
+                }
+            }
+            res.onSuccess { s ->
+                snackbarHostState.showSnackbar(
+                    "Импортировано: ${s.documentsAdded} док. (объед. ${s.documentsMerged}), ${s.bookmarksAdded} закл., ${s.rulesAdded} правил",
+                )
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar("Ошибка импорта: ${err.message ?: "некорректный файл"}")
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -406,10 +456,27 @@ fun SettingsScreen(
                 Text("Занято аудиокэшем: %.1f МБ".format(mb))
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Android Auto Backup автоматически сохраняет библиотеку, позиции и закладки (аудиокэш и модели исключены, чтобы уложиться в лимит 25 МБ).",
+                    "Android Auto Backup автоматически сохраняет библиотеку, позиции и закладки (аудиокэш и модели исключены, чтобы уложиться в лимит 25 МБ). Ручной бэкап сохраняет все тексты, позиции, закладки и словарь произношения без API-ключа Google Cloud.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { exportBackupLauncher.launch("voxareader-backup.json") },
+                    ) {
+                        Icon(Icons.Rounded.FileUpload, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Экспорт JSON")
+                    }
+                    OutlinedButton(
+                        onClick = { importBackupLauncher.launch(arrayOf("application/json", "text/*")) },
+                    ) {
+                        Icon(Icons.Rounded.FileDownload, contentDescription = null)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Импорт JSON")
+                    }
+                }
                 Spacer(Modifier.height(10.dp))
                 OutlinedButton(onClick = {
                     scope.launch {
