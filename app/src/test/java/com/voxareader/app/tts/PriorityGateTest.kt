@@ -1,14 +1,16 @@
 package com.voxareader.app.tts
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
 import java.util.Collections
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class PriorityGateTest {
 
     @Test
@@ -18,26 +20,27 @@ class PriorityGateTest {
         val releaseHolder = CompletableDeferred<Unit>()
         val order = Collections.synchronizedList(mutableListOf<String>())
 
-        val holder = launch(Dispatchers.Default) {
+        val holder = launch {
             gate.withPermit(SynthesisPriority.HIGH) {
                 holderEntered.complete(Unit)
                 releaseHolder.await()
             }
         }
+        runCurrent()
         holderEntered.await()
 
-        val low1 = launch(Dispatchers.Default) {
+        val low1 = launch {
             gate.withPermit(SynthesisPriority.LOW) { order.add("low1") }
         }
-        val low2 = launch(Dispatchers.Default) {
+        val low2 = launch {
             gate.withPermit(SynthesisPriority.LOW) { order.add("low2") }
         }
-        val high1 = launch(Dispatchers.Default) {
+        val high1 = launch {
             gate.withPermit(SynthesisPriority.HIGH) { order.add("high1") }
         }
 
-        // Wait briefly so all three jobs queue up behind the holder
-        kotlinx.coroutines.delay(50L)
+        // Ensure all three jobs deterministically enqueue behind the holder
+        runCurrent()
         releaseHolder.complete(Unit)
 
         holder.join()
@@ -45,8 +48,7 @@ class PriorityGateTest {
         low1.join()
         low2.join()
 
-        assertEquals(3, order.size)
-        assertEquals("high1", order.first())
+        assertEquals(listOf("high1", "low1", "low2"), order)
     }
 
     @Test
@@ -55,27 +57,28 @@ class PriorityGateTest {
         val holderEntered = CompletableDeferred<Unit>()
         val releaseHolder = CompletableDeferred<Unit>()
 
-        val holder = launch(Dispatchers.Default) {
+        val holder = launch {
             gate.withPermit(SynthesisPriority.HIGH) {
                 holderEntered.complete(Unit)
                 releaseHolder.await()
             }
         }
+        runCurrent()
         holderEntered.await()
 
-        val cancelled = launch(Dispatchers.Default) {
+        val cancelled = launch {
             gate.withPermit(SynthesisPriority.LOW) {
                 // Should never run
             }
         }
-        kotlinx.coroutines.delay(30L)
+        runCurrent()
         cancelled.cancel()
         cancelled.join()
 
-        val next = async(Dispatchers.Default) {
+        val next = async {
             gate.withPermit(SynthesisPriority.HIGH) { "ok" }
         }
-        kotlinx.coroutines.delay(30L)
+        runCurrent()
         releaseHolder.complete(Unit)
         holder.join()
 

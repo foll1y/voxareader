@@ -6,16 +6,18 @@ import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -250,9 +252,21 @@ fun ReaderScreen(
     }
 
     val isDownloadingThisDoc = downloadState.isDownloading && downloadState.documentId == documentId
-    val isDocCached = (document?.audioCachedCount ?: 0) > 0 &&
+    val docCachedCount = document?.audioCachedCount ?: 0
+    val isDocCached = docCachedCount > 0 &&
         paragraphs.isNotEmpty() &&
-        (document?.audioCachedCount ?: 0) >= paragraphs.size
+        docCachedCount >= paragraphs.size
+    val cacheBannerState = PlaybackCacheUiFormatter.buildBannerState(
+        isDownloadingThisDoc = isDownloadingThisDoc,
+        downloadDone = downloadState.done,
+        downloadTotal = downloadState.total,
+        isThisDocActive = isThisDocActive,
+        isBufferingAhead = playbackState.isBufferingAhead,
+        bufferedAheadCount = playbackState.bufferedAheadCount,
+        bufferTargetCount = playbackState.bufferTargetCount,
+        cachedParagraphsCount = docCachedCount,
+        totalParagraphs = paragraphs.size,
+    )
     val chipEngineLabel = if (isThisDocActive && playbackState.engineBadge.contains("резерв")) {
         playbackState.engineBadge
     } else {
@@ -297,8 +311,8 @@ fun ReaderScreen(
                         text = if (paragraphs.isNotEmpty()) {
                             buildString {
                                 append("Абз. ${activeParagraphIndex + 1} из ${paragraphs.size}")
-                                if (isThisDocActive && playbackState.bufferedAheadCount > 0) {
-                                    append(" · буфер +${playbackState.bufferedAheadCount}")
+                                if (cacheBannerState is ReaderCacheBannerState.Hidden && docCachedCount > 0) {
+                                    append(" · кэш ${docCachedCount.coerceAtMost(paragraphs.size)}/${paragraphs.size}")
                                 }
                                 append(" · ${pausePreset.shortLabel}")
                             }
@@ -344,26 +358,16 @@ fun ReaderScreen(
                 )
             }
 
-            // Download progress bar
-            if (isDownloadingThisDoc) {
-                val p = if (downloadState.total > 0) {
-                    downloadState.done.toFloat() / downloadState.total.toFloat()
-                } else 0f
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    Text(
-                        text = "Кэширование аудио: ${downloadState.done}/${downloadState.total} абз. (нажмите значок загрузки для отмены)",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    LinearProgressIndicator(
-                        progress = { p },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(50)),
-                    )
-                }
+            // Live caching / buffering status strip
+            AnimatedVisibility(
+                visible = cacheBannerState !is ReaderCacheBannerState.Hidden,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                ReaderCacheStatusStrip(
+                    state = cacheBannerState,
+                    onCancelDownload = { app.audioDownloadManager.cancel() },
+                )
             }
 
             // Focus-Reading Paragraphs
@@ -969,6 +973,155 @@ private fun formatSleepRemaining(option: SleepTimerOption, secondsRemaining: Lon
             val m = secs / 60
             val s = secs % 60
             "%d:%02d".format(m, s)
+        }
+    }
+}
+
+@Composable
+private fun ReaderCacheStatusStrip(
+    state: ReaderCacheBannerState,
+    onCancelDownload: () -> Unit,
+) {
+    if (state is ReaderCacheBannerState.Hidden) return
+
+    val borderColor = MaterialTheme.voxaColors.glassBorder
+    val bgColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(bgColor)
+            .drawBehind {
+                drawLine(
+                    color = borderColor,
+                    start = Offset(0f, size.height),
+                    end = Offset(size.width, size.height),
+                    strokeWidth = 1.dp.toPx(),
+                )
+            }
+            .padding(horizontal = 16.dp, vertical = 7.dp),
+    ) {
+        when (state) {
+            is ReaderCacheBannerState.ManualDownload -> {
+                val accent = MaterialTheme.voxaColors.bookmark
+                val animatedProgress by animateFloatAsState(
+                    targetValue = state.progress.coerceIn(0f, 1f),
+                    animationSpec = tween(durationMillis = 220),
+                    label = "manualDownloadProgress",
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(12.dp),
+                        strokeWidth = 1.6.dp,
+                        color = accent,
+                    )
+                    Text(
+                        text = state.title,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = state.detail,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = accent,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = "Отмена",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onCancelDownload)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    )
+                }
+                Spacer(Modifier.height(5.dp))
+                LinearProgressIndicator(
+                    progress = { animatedProgress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(50)),
+                    color = accent,
+                    trackColor = borderColor,
+                )
+            }
+            is ReaderCacheBannerState.AutoBuffering -> {
+                val accent = if (state.isActive) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.voxaColors.bookmark
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (state.isActive) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.6.dp,
+                            color = accent,
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.OfflinePin,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                    Text(
+                        text = state.title,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = state.detail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (state.isFullyCached) accent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+                Spacer(Modifier.height(5.dp))
+                val targetProgress = state.progress
+                if (targetProgress == null) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = accent,
+                        trackColor = borderColor,
+                    )
+                } else {
+                    val animatedBufferProgress by animateFloatAsState(
+                        targetValue = targetProgress.coerceIn(0f, 1f),
+                        animationSpec = tween(durationMillis = 240),
+                        label = "autoBufferProgress",
+                    )
+                    LinearProgressIndicator(
+                        progress = { animatedBufferProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(50)),
+                        color = accent,
+                        trackColor = borderColor,
+                    )
+                }
+            }
+            ReaderCacheBannerState.Hidden -> Unit
         }
     }
 }

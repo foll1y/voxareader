@@ -29,6 +29,7 @@ import com.voxareader.app.R
 import com.voxareader.app.VoxaReaderApp
 import com.voxareader.app.data.db.DocumentEntity
 import com.voxareader.app.data.db.ParagraphEntity
+import com.voxareader.app.data.prefs.AppSettings
 import com.voxareader.app.data.prefs.ParagraphPausePreset
 import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.tts.SynthesisPriority
@@ -68,6 +69,8 @@ data class PlaybackUiState(
     val speed: Float = 1.0f,
     val engineBadge: String = "",
     val bufferedAheadCount: Int = 0,
+    val bufferTargetCount: Int = 0,
+    val isBufferingAhead: Boolean = false,
     val errorMessage: String? = null,
     val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
     val sleepSecondsRemaining: Long? = null,
@@ -93,6 +96,8 @@ class PlaybackService : MediaSessionService() {
     private var activeDiskFillGen: Long = -1L
     private var queuedUpToIndex: Int = -1
     private var diskBufferedUpToIndex: Int = -1
+    private var isQueueFilling: Boolean = false
+    private var isDiskPrefetching: Boolean = false
     private val queuedBadges = mutableMapOf<Int, String>()
 
     private var startJob: Job? = null
@@ -297,6 +302,8 @@ class PlaybackService : MediaSessionService() {
         queuedBadges.clear()
         queuedUpToIndex = -1
         diskBufferedUpToIndex = -1
+        isQueueFilling = false
+        isDiskPrefetching = false
         isInForeground = false
         player.removeListener(playerListener)
         mediaSession?.release()
@@ -342,6 +349,8 @@ class PlaybackService : MediaSessionService() {
         queuedBadges.clear()
         queuedUpToIndex = -1
         diskBufferedUpToIndex = -1
+        isQueueFilling = false
+        isDiskPrefetching = false
 
         updateState {
             it.copy(
@@ -352,6 +361,8 @@ class PlaybackService : MediaSessionService() {
                 totalParagraphs = paragraphs.size,
                 isLoading = true,
                 bufferedAheadCount = 0,
+                bufferTargetCount = 0,
+                isBufferingAhead = false,
                 errorMessage = null,
             )
         }
@@ -417,6 +428,52 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    private fun refreshBufferingFlag(gen: Long) {
+        if (gen != queueGeneration) return
+        updateState { it.copy(isBufferingAhead = isQueueFilling || isDiskPrefetching) }
+    }
+
+    private fun computeBufferTargetUpTo(settings: AppSettings): Int {
+        if (paragraphs.isEmpty()) return -1
+        var hardLimit = paragraphs.lastIndex
+        val stopCh = endOfChapterStopIndex
+        if (stopCh != null) {
+            var stopEnd = currentIndex
+            for (i in currentIndex..paragraphs.lastIndex) {
+                if (paragraphs[i].chapterIndex == stopCh) {
+                    stopEnd = i
+                } else {
+                    break
+                }
+            }
+            hardLimit = stopEnd
+        }
+        return if (settings.ttsEngine == TtsEngineChoice.SUPERTONIC_OFFLINE &&
+            app.supertonicModelManager.isModelReady()
+        ) {
+            if (settings.localPrefetchCount < 0) {
+                val activeChapter = paragraphs.getOrNull(currentIndex)?.chapterIndex ?: return currentIndex
+                var chapterEnd = currentIndex
+                for (i in currentIndex..hardLimit) {
+                    if (paragraphs[i].chapterIndex == activeChapter) {
+                        chapterEnd = i
+                    } else {
+                        break
+                    }
+                }
+                chapterEnd.coerceAtMost((currentIndex + CHAPTER_DISK_PREFETCH_CAP).coerceAtMost(hardLimit))
+            } else {
+                (currentIndex + settings.localPrefetchCount.coerceIn(3, 50)).coerceAtMost(hardLimit)
+            }
+        } else {
+            (currentIndex + settings.prefetchCount.coerceIn(2, 6)).coerceAtMost(hardLimit)
+        }
+    }
+
+    private fun computeBufferTargetCount(settings: AppSettings): Int {
+        return (computeBufferTargetUpTo(settings) - currentIndex).coerceAtLeast(0)
+    }
+
     private fun ensureQueueFilled(gen: Long) {
         val doc = currentDocument ?: return
         if (gen != queueGeneration) return
@@ -424,85 +481,98 @@ class PlaybackService : MediaSessionService() {
 
         activeFillGen = gen
         queueFillJob = serviceScope.launch {
-            while (gen == queueGeneration) {
-                val settings = app.settingsRepository.currentSettings()
-                currentPauseMs = settings.paragraphPauseMs
-                val lookAhead = if (settings.ttsEngine == TtsEngineChoice.SUPERTONIC_OFFLINE) {
-                    EXO_QUEUE_WINDOW_LOCAL
-                } else {
-                    settings.prefetchCount.coerceIn(2, 6)
-                }
-                val targetUpTo = (currentIndex + lookAhead).coerceAtMost(paragraphs.lastIndex)
-                val nextIdx = queuedUpToIndex + 1
+            try {
+                while (gen == queueGeneration) {
+                    val settings = app.settingsRepository.currentSettings()
+                    currentPauseMs = settings.paragraphPauseMs
+                    val fullTargetCount = computeBufferTargetCount(settings)
+                    updateState { it.copy(bufferTargetCount = fullTargetCount) }
 
-                if (nextIdx > targetUpTo || nextIdx >= paragraphs.size) break
-                val stopCh = endOfChapterStopIndex
-                if (stopCh != null && paragraphs[nextIdx].chapterIndex != stopCh) break
-
-                val nextParagraph = paragraphs[nextIdx]
-                val priority = if (nextIdx == currentIndex + 1) {
-                    SynthesisPriority.HIGH
-                } else {
-                    SynthesisPriority.LOW
-                }
-                val result = app.ttsOrchestrator.getOrSynthesize(
-                    docId = doc.id,
-                    paragraphIndex = nextIdx,
-                    rawText = nextParagraph.text,
-                    language = doc.language,
-                    priority = priority,
-                )
-                if (gen != queueGeneration) return@launch
-
-                val synth = result.getOrElse { err ->
-                    if (player.playbackState == Player.STATE_ENDED && nextIdx == currentIndex + 1) {
-                        updateState {
-                            it.copy(
-                                isLoading = false,
-                                isPlaying = false,
-                                errorMessage = err.message ?: "Не удалось озвучить следующий абзац",
-                            )
-                        }
+                    val lookAhead = if (settings.ttsEngine == TtsEngineChoice.SUPERTONIC_OFFLINE) {
+                        EXO_QUEUE_WINDOW_LOCAL
+                    } else {
+                        settings.prefetchCount.coerceIn(2, 6)
                     }
-                    return@launch
-                }
+                    val targetUpTo = (currentIndex + lookAhead).coerceAtMost(paragraphs.lastIndex)
+                    val nextIdx = queuedUpToIndex + 1
 
-                // Append pause WAV only when user chooses SHORT/NORMAL; SEAMLESS (100ms) is pure 0ms transition
-                val extraPauseMs = (currentPauseMs - ParagraphPausePreset.SEAMLESS.ms).coerceAtLeast(0)
-                val wasWaitingAtEnd = player.playbackState == Player.STATE_ENDED && player.playWhenReady
-                if (extraPauseMs > 0) {
-                    val pauseFile = withContext(Dispatchers.IO) { getOrCreatePauseFile(extraPauseMs) }
+                    if (nextIdx > targetUpTo || nextIdx >= paragraphs.size) break
+                    val stopCh = endOfChapterStopIndex
+                    if (stopCh != null && paragraphs[nextIdx].chapterIndex != stopCh) break
+
+                    isQueueFilling = true
+                    refreshBufferingFlag(gen)
+
+                    val nextParagraph = paragraphs[nextIdx]
+                    val priority = if (nextIdx == currentIndex + 1) {
+                        SynthesisPriority.HIGH
+                    } else {
+                        SynthesisPriority.LOW
+                    }
+                    val result = app.ttsOrchestrator.getOrSynthesize(
+                        docId = doc.id,
+                        paragraphIndex = nextIdx,
+                        rawText = nextParagraph.text,
+                        language = doc.language,
+                        priority = priority,
+                    )
                     if (gen != queueGeneration) return@launch
-                    val pauseItem = MediaItem.Builder()
-                        .setMediaId(pauseMediaId(doc.id, nextIdx))
-                        .setUri(Uri.fromFile(pauseFile))
-                        .build()
-                    player.addMediaItem(pauseItem)
-                }
 
-                val mediaItem = buildParagraphMediaItem(doc, nextIdx, synth.badgeLabel, synth.file)
-                queuedBadges[nextIdx] = synth.badgeLabel
-                val paragraphItemIndex = player.mediaItemCount
-                player.addMediaItem(mediaItem)
-                queuedUpToIndex = nextIdx
-                if (nextIdx > diskBufferedUpToIndex) {
-                    diskBufferedUpToIndex = nextIdx
-                }
-                val buffered = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) - currentIndex).coerceAtLeast(0)
-                updateState { it.copy(bufferedAheadCount = buffered) }
+                    val synth = result.getOrElse { err ->
+                        if (player.playbackState == Player.STATE_ENDED && nextIdx == currentIndex + 1) {
+                            updateState {
+                                it.copy(
+                                    isLoading = false,
+                                    isPlaying = false,
+                                    errorMessage = err.message ?: "Не удалось озвучить следующий абзац",
+                                )
+                            }
+                        }
+                        return@launch
+                    }
 
-                if (wasWaitingAtEnd) {
-                    player.seekTo(paragraphItemIndex, 0L)
-                    player.prepare()
-                    player.play()
-                }
+                    // Append pause WAV only when user chooses SHORT/NORMAL; SEAMLESS (100ms) is pure 0ms transition
+                    val extraPauseMs = (currentPauseMs - ParagraphPausePreset.SEAMLESS.ms).coerceAtLeast(0)
+                    val wasWaitingAtEnd = player.playbackState == Player.STATE_ENDED && player.playWhenReady
+                    if (extraPauseMs > 0) {
+                        val pauseFile = withContext(Dispatchers.IO) { getOrCreatePauseFile(extraPauseMs) }
+                        if (gen != queueGeneration) return@launch
+                        val pauseItem = MediaItem.Builder()
+                            .setMediaId(pauseMediaId(doc.id, nextIdx))
+                            .setUri(Uri.fromFile(pauseFile))
+                            .build()
+                        player.addMediaItem(pauseItem)
+                    }
 
-                if (!synth.fromCache) {
-                    updateCachedCountAsync(doc.id)
+                    val mediaItem = buildParagraphMediaItem(doc, nextIdx, synth.badgeLabel, synth.file)
+                    queuedBadges[nextIdx] = synth.badgeLabel
+                    val paragraphItemIndex = player.mediaItemCount
+                    player.addMediaItem(mediaItem)
+                    queuedUpToIndex = nextIdx
+                    if (nextIdx > diskBufferedUpToIndex) {
+                        diskBufferedUpToIndex = nextIdx
+                    }
+                    val buffered = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) - currentIndex).coerceAtLeast(0)
+                    updateState { it.copy(bufferedAheadCount = buffered) }
+
+                    if (wasWaitingAtEnd) {
+                        player.seekTo(paragraphItemIndex, 0L)
+                        player.prepare()
+                        player.play()
+                    }
+
+                    if (!synth.fromCache) {
+                        updateCachedCountAsync(doc.id)
+                    }
                 }
-            }
-            if (gen == queueGeneration) {
-                startDiskPrefetch(gen)
+                if (gen == queueGeneration) {
+                    startDiskPrefetch(gen)
+                }
+            } finally {
+                if (gen == queueGeneration) {
+                    isQueueFilling = false
+                    refreshBufferingFlag(gen)
+                }
             }
         }
     }
@@ -514,65 +584,58 @@ class PlaybackService : MediaSessionService() {
 
         activeDiskFillGen = gen
         diskPrefetchJob = serviceScope.launch {
-            val settings = app.settingsRepository.currentSettings()
-            if (settings.ttsEngine != TtsEngineChoice.SUPERTONIC_OFFLINE ||
-                !app.supertonicModelManager.isModelReady()
-            ) {
-                return@launch
-            }
-            if (paragraphs.isEmpty()) return@launch
+            try {
+                val settings = app.settingsRepository.currentSettings()
+                val targetUpTo = computeBufferTargetUpTo(settings)
+                val fullTargetCount = (targetUpTo - currentIndex).coerceAtLeast(0)
+                updateState { it.copy(bufferTargetCount = fullTargetCount) }
 
-            val targetUpTo = if (settings.localPrefetchCount < 0) {
-                val activeChapter = paragraphs.getOrNull(currentIndex)?.chapterIndex ?: return@launch
-                var chapterEnd = currentIndex
-                for (i in currentIndex..paragraphs.lastIndex) {
-                    if (paragraphs[i].chapterIndex == activeChapter) {
-                        chapterEnd = i
-                    } else {
-                        break
+                if (settings.ttsEngine != TtsEngineChoice.SUPERTONIC_OFFLINE ||
+                    !app.supertonicModelManager.isModelReady() ||
+                    paragraphs.isEmpty()
+                ) {
+                    return@launch
+                }
+
+                var idx = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) + 1).coerceAtLeast(currentIndex + 1)
+                while (gen == queueGeneration && idx <= targetUpTo && idx < paragraphs.size) {
+                    val stopCh = endOfChapterStopIndex
+                    if (stopCh != null && paragraphs[idx].chapterIndex != stopCh) break
+                    if (isMemoryTight()) break
+
+                    if (!isDiskPrefetching) {
+                        isDiskPrefetching = true
+                        refreshBufferingFlag(gen)
                     }
-                }
-                chapterEnd.coerceAtMost((currentIndex + CHAPTER_DISK_PREFETCH_CAP).coerceAtMost(paragraphs.lastIndex))
-            } else {
-                (currentIndex + settings.localPrefetchCount.coerceIn(3, 50)).coerceAtMost(paragraphs.lastIndex)
-            }
 
-            var idx = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) + 1).coerceAtLeast(currentIndex + 1)
-            var synthesizedCount = 0
-            while (gen == queueGeneration && idx <= targetUpTo && idx < paragraphs.size) {
-                val stopCh = endOfChapterStopIndex
-                if (stopCh != null && paragraphs[idx].chapterIndex != stopCh) break
-                if (isMemoryTight()) break
+                    val nextParagraph = paragraphs[idx]
+                    val result = app.ttsOrchestrator.getOrSynthesize(
+                        docId = doc.id,
+                        paragraphIndex = idx,
+                        rawText = nextParagraph.text,
+                        language = doc.language,
+                        priority = SynthesisPriority.LOW,
+                    )
+                    if (gen != queueGeneration) return@launch
 
-                val nextParagraph = paragraphs[idx]
-                val result = app.ttsOrchestrator.getOrSynthesize(
-                    docId = doc.id,
-                    paragraphIndex = idx,
-                    rawText = nextParagraph.text,
-                    language = doc.language,
-                    priority = SynthesisPriority.LOW,
-                )
-                if (gen != queueGeneration) return@launch
+                    val synth = result.getOrNull() ?: break
+                    if (idx > diskBufferedUpToIndex) {
+                        diskBufferedUpToIndex = idx
+                    }
+                    val buffered = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) - currentIndex).coerceAtLeast(0)
+                    updateState { it.copy(bufferedAheadCount = buffered) }
 
-                val synth = result.getOrNull() ?: break
-                if (idx > diskBufferedUpToIndex) {
-                    diskBufferedUpToIndex = idx
-                }
-                val buffered = (maxOf(queuedUpToIndex, diskBufferedUpToIndex) - currentIndex).coerceAtLeast(0)
-                updateState { it.copy(bufferedAheadCount = buffered) }
-
-                if (!synth.fromCache) {
-                    synthesizedCount++
-                    if (synthesizedCount % 5 == 0) {
+                    if (!synth.fromCache) {
                         updateCachedCountAsync(doc.id)
+                        delay(100L)
                     }
-                    delay(100L)
+                    idx++
                 }
-                idx++
-            }
-
-            if (synthesizedCount > 0 && gen == queueGeneration) {
-                updateCachedCountAsync(doc.id)
+            } finally {
+                if (gen == queueGeneration) {
+                    isDiskPrefetching = false
+                    refreshBufferingFlag(gen)
+                }
             }
         }
     }
@@ -660,7 +723,15 @@ class PlaybackService : MediaSessionService() {
             }
             queuedUpToIndex = currentIndex
             diskBufferedUpToIndex = currentIndex
-            updateState { it.copy(bufferedAheadCount = 0) }
+            isQueueFilling = false
+            isDiskPrefetching = false
+            updateState {
+                it.copy(
+                    bufferedAheadCount = 0,
+                    bufferTargetCount = 0,
+                    isBufferingAhead = false,
+                )
+            }
             ensureQueueFilled(queueGeneration)
         }
     }
@@ -795,6 +866,8 @@ class PlaybackService : MediaSessionService() {
         queuedBadges.clear()
         queuedUpToIndex = -1
         diskBufferedUpToIndex = -1
+        isQueueFilling = false
+        isDiskPrefetching = false
         player.stop()
         player.clearMediaItems()
         updateState {

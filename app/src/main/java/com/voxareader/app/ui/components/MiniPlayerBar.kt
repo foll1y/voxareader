@@ -73,6 +73,11 @@ fun MiniPlayerBar(
                         append(" · ")
                         append(state.engineBadge)
                     }
+                    if (state.isBufferingAhead && state.bufferTargetCount > 0) {
+                        append(" · кэш +${state.bufferedAheadCount}/${state.bufferTargetCount}")
+                    } else if (state.bufferedAheadCount > 0) {
+                        append(" · буфер +${state.bufferedAheadCount}")
+                    }
                 }
                 Text(
                     text = subtitle,

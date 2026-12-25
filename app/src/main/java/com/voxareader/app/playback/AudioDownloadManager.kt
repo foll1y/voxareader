@@ -8,12 +8,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class AudioDownloadState(
     val isDownloading: Boolean = false,
@@ -66,7 +68,7 @@ class AudioDownloadManager(
                     )
                     if (res.isFailure) failures++
                     val step = idx + 1
-                    if (step % 5 == 0 || step == targets.size) {
+                    if (res.getOrNull()?.fromCache == false || step % 5 == 0 || step == targets.size) {
                         val cachedCount = cacheManager.countCachedParagraphs(doc.id)
                         documentDao.updateAudioCachedCount(doc.id, cachedCount)
                     }
@@ -93,6 +95,10 @@ class AudioDownloadManager(
                     message = summary,
                 )
             } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    val cachedCount = cacheManager.countCachedParagraphs(doc.id)
+                    documentDao.updateAudioCachedCount(doc.id, cachedCount)
+                }
                 _state.value = AudioDownloadState(
                     isDownloading = false,
                     documentId = documentId,

@@ -88,6 +88,7 @@ import com.voxareader.app.ui.components.CircularGlassIconButton
 import com.voxareader.app.ui.components.MiniPlayerBar
 import com.voxareader.app.ui.components.ProgressRing
 import com.voxareader.app.ui.components.shortEngineDisplayName
+import com.voxareader.app.ui.reader.PlaybackCacheUiFormatter
 import com.voxareader.app.ui.theme.voxaColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -124,6 +125,7 @@ fun LibraryScreen(
         .collectAsStateWithLifecycle(initialValue = AppSettings())
     val modelState by app.supertonicModelManager.state.collectAsStateWithLifecycle()
     val playbackState by app.playbackController.state.collectAsStateWithLifecycle()
+    val downloadState by app.audioDownloadManager.state.collectAsStateWithLifecycle()
 
     var filter by remember { mutableStateOf(LibraryFilter.ALL) }
     var searchQuery by remember { mutableStateOf("") }
@@ -465,8 +467,16 @@ fun LibraryScreen(
                         }
                     } else {
                         items(filteredDocs, key = { it.id }) { doc ->
+                            val activeDownloadLabel = if (
+                                downloadState.isDownloading && downloadState.documentId == doc.id
+                            ) {
+                                "Кэш ${downloadState.done}/${downloadState.total.coerceAtLeast(1)}…"
+                            } else {
+                                null
+                            }
                             DocumentCard(
                                 document = doc,
+                                activeDownloadLabel = activeDownloadLabel,
                                 onClick = { onOpenDocument(doc.id) },
                                 onDeleteClick = { docPendingDelete = doc },
                             )
@@ -714,8 +724,13 @@ private fun HeroContinueCard(
             append(" · ")
             append(sourceLabel(document.sourceType))
         }
-        if (document.audioCachedCount > 0) {
-            append(" · офлайн кэш")
+        val cacheBadge = PlaybackCacheUiFormatter.formatLibraryCacheBadge(
+            cachedCount = document.audioCachedCount,
+            totalParagraphs = document.totalParagraphs,
+        )
+        if (cacheBadge != null) {
+            append(" · ")
+            append(cacheBadge.lowercase())
         }
     }
 
@@ -795,6 +810,7 @@ private fun HeroContinueCard(
 @Composable
 private fun DocumentCard(
     document: DocumentEntity,
+    activeDownloadLabel: String? = null,
     onClick: () -> Unit,
     onDeleteClick: () -> Unit,
 ) {
@@ -807,6 +823,10 @@ private fun DocumentCard(
         SourceType.BOOK_TXT,
     )
     val isFullyCached = document.totalParagraphs > 0 && document.audioCachedCount >= document.totalParagraphs
+    val cacheLabel = activeDownloadLabel ?: PlaybackCacheUiFormatter.formatLibraryCacheBadge(
+        cachedCount = document.audioCachedCount,
+        totalParagraphs = document.totalParagraphs,
+    )
 
     Surface(
         onClick = onClick,
@@ -881,17 +901,29 @@ private fun DocumentCard(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (document.audioCachedCount > 0) {
-                        Icon(
-                            imageVector = Icons.Rounded.OfflinePin,
-                            contentDescription = null,
-                            tint = MaterialTheme.voxaColors.bookmark,
-                            modifier = Modifier.size(12.dp),
-                        )
+                    if (cacheLabel != null) {
+                        if (activeDownloadLabel != null) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(10.dp),
+                                strokeWidth = 1.5.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.OfflinePin,
+                                contentDescription = null,
+                                tint = MaterialTheme.voxaColors.bookmark,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
                         Text(
-                            text = "Кэш",
+                            text = cacheLabel,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.voxaColors.bookmark,
+                            color = if (activeDownloadLabel != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.voxaColors.bookmark
+                            },
                             maxLines = 1,
                         )
                     }
