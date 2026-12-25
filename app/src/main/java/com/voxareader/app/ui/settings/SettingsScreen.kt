@@ -1,5 +1,6 @@
 package com.voxareader.app.ui.settings
 
+import android.media.MediaPlayer
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -9,19 +10,27 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -35,6 +44,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -44,6 +54,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -52,10 +63,12 @@ import com.voxareader.app.VoxaReaderApp
 import com.voxareader.app.data.prefs.AppSettings
 import com.voxareader.app.data.prefs.ThemeMode
 import com.voxareader.app.data.prefs.TtsEngineChoice
+import com.voxareader.app.tts.ModelDownloadState
 import com.voxareader.app.tts.VoiceCatalog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,13 +77,25 @@ fun SettingsScreen(
     onBack: () -> Unit,
     onOpenPronunciation: () -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val settings by app.settingsRepository.settingsFlow
         .collectAsStateWithLifecycle(initialValue = AppSettings())
+    val modelState by app.supertonicModelManager.state
+        .collectAsStateWithLifecycle()
 
     var googleKeyInput by remember(settings.googleApiKey) { mutableStateOf(settings.googleApiKey) }
     var cacheBytes by remember { mutableLongStateOf(0L) }
+    var isTestingVoice by remember { mutableStateOf(false) }
+    var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            previewPlayer?.release()
+            previewPlayer = null
+        }
+    }
 
     fun refreshCacheSize() {
         scope.launch {
@@ -78,7 +103,40 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(Unit) { refreshCacheSize() }
+    LaunchedEffect(Unit) {
+        refreshCacheSize()
+        app.supertonicModelManager.refreshState()
+    }
+
+    fun testSupertonicVoice() {
+        if (isTestingVoice) return
+        isTestingVoice = true
+        scope.launch {
+            val previewFile = File(context.cacheDir, "supertonic_preview.wav")
+            val result = app.supertonicOfflineTtsEngine.synthesizeToFile(
+                text = "Привет! Это проверка офлайн-синтеза речи Supertonic 3 на русском языке.",
+                language = "ru",
+                voiceId = settings.supertonicSpeakerId.toString(),
+                outputFile = previewFile,
+            )
+            isTestingVoice = false
+            result.onSuccess { file ->
+                previewPlayer?.release()
+                val mp = MediaPlayer().apply {
+                    setDataSource(file.absolutePath)
+                    prepare()
+                    setOnCompletionListener {
+                        it.release()
+                        previewPlayer = null
+                    }
+                    start()
+                }
+                previewPlayer = mp
+            }.onFailure { err ->
+                snackbarHostState.showSnackbar("Ошибка проверки голоса: ${err.message ?: "неизвестная ошибка"}")
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -129,7 +187,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Автопереход в офлайн", style = MaterialTheme.typography.bodyLarge)
                         Text(
-                            "При потере сети или ошибке облака переключаться на локальный движок",
+                            "При потере сети или ошибке облака сначала включается Supertonic 3, затем системный TTS",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -138,6 +196,115 @@ fun SettingsScreen(
                         checked = settings.autoOfflineFallback,
                         onCheckedChange = { scope.launch { app.settingsRepository.setAutoOfflineFallback(it) } },
                     )
+                }
+            }
+
+            // Supertonic 3 Offline Neural TTS
+            SectionCard(title = "Офлайн-нейросеть (Supertonic 3 int8)") {
+                when (val s = modelState) {
+                    is ModelDownloadState.NotInstalled -> {
+                        Text(
+                            "Модель не установлена. После разовой загрузки по Wi-Fi (~129 МБ) русская и английская речь будет синтезироваться локально без интернета.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Button(onClick = { app.supertonicModelManager.startDownload() }) {
+                            Icon(Icons.Rounded.Download, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Скачать (~129 МБ)")
+                        }
+                    }
+                    is ModelDownloadState.Downloading -> {
+                        val dlMb = s.bytesDownloaded / (1024.0 * 1024.0)
+                        val totMb = s.totalBytes / (1024.0 * 1024.0)
+                        Text("Загрузка: ${s.percent}% (%.1f / %.1f МБ)".format(dlMb, totMb))
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { s.percent / 100f },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedButton(onClick = { app.supertonicModelManager.cancelDownload() }) {
+                            Text("Отмена")
+                        }
+                    }
+                    is ModelDownloadState.Extracting -> {
+                        Text("Распаковка архива (файлов: ${s.filesDone})…")
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    is ModelDownloadState.Error -> {
+                        Text(
+                            "Ошибка: ${s.message}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { app.supertonicModelManager.startDownload() }) {
+                            Text("Повторить загрузку")
+                        }
+                    }
+                    is ModelDownloadState.Ready -> {
+                        val sizeMb = s.sizeBytes / (1024.0 * 1024.0)
+                        Text(
+                            "Установлена (%.1f МБ) — готова к работе офлайн".format(sizeMb),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text("Голос (1–10): ${settings.supertonicSpeakerId + 1}")
+                        Slider(
+                            value = settings.supertonicSpeakerId.toFloat(),
+                            onValueChange = {
+                                scope.launch { app.settingsRepository.setSupertonicSpeakerId(it.toInt()) }
+                            },
+                            valueRange = 0f..9f,
+                            steps = 8,
+                        )
+                        Text("Шаги качества (5 — быстрее, 8 — чище): ${settings.supertonicSteps}")
+                        Row(
+                            modifier = Modifier.padding(top = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(5, 8).forEach { st ->
+                                FilterChip(
+                                    selected = settings.supertonicSteps == st,
+                                    onClick = { scope.launch { app.settingsRepository.setSupertonicSteps(st) } },
+                                    label = { Text(if (st == 5) "5 (быстро)" else "8 (качество)") },
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = ::testSupertonicVoice,
+                                enabled = !isTestingVoice,
+                            ) {
+                                if (isTestingVoice) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                } else {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                Text("Проверить голос")
+                            }
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    app.supertonicOfflineTtsEngine.release()
+                                    app.supertonicModelManager.deleteModel()
+                                    snackbarHostState.showSnackbar("Модель Supertonic 3 удалена")
+                                }
+                            }) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Удалить")
+                            }
+                        }
+                    }
                 }
             }
 

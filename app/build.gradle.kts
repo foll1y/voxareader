@@ -62,7 +62,30 @@ ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
 }
 
+val sherpaOnnxAar = file("libs/sherpa-onnx-2.0.4.aar")
+val downloadSherpaOnnxAar by tasks.registering {
+    outputs.file(sherpaOnnxAar)
+    doLast {
+        if (!sherpaOnnxAar.exists() || sherpaOnnxAar.length() < 10_000_000L) {
+            sherpaOnnxAar.parentFile.mkdirs()
+            val url = uri("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar").toURL()
+            val tmp = File(sherpaOnnxAar.parentFile, "${sherpaOnnxAar.name}.tmp")
+            logger.lifecycle("Downloading sherpa-onnx-2.0.4.aar...")
+            url.openStream().use { input ->
+                tmp.outputStream().use { output -> input.copyTo(output) }
+            }
+            if (sherpaOnnxAar.exists()) sherpaOnnxAar.delete()
+            check(tmp.renameTo(sherpaOnnxAar)) { "Failed to move downloaded sherpa-onnx AAR" }
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(downloadSherpaOnnxAar)
+}
+
 dependencies {
+    implementation(files(sherpaOnnxAar) { builtBy(downloadSherpaOnnxAar) })
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.ktx)

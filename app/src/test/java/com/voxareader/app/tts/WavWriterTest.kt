@@ -1,0 +1,47 @@
+package com.voxareader.app.tts
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class WavWriterTest {
+
+    @Test
+    fun encodesValidPcm16MonoWavWithClipping() {
+        val samples = floatArrayOf(-2.0f, -0.5f, 0.0f, 0.5f, 2.0f, Float.NaN)
+        val wav = WavWriter.encodePcm16MonoWav(samples, sampleRate = 24000)
+
+        assertEquals(44 + samples.size * 2, wav.size)
+        assertEquals("RIFF", String(wav, 0, 4, Charsets.US_ASCII))
+        assertEquals("WAVE", String(wav, 8, 4, Charsets.US_ASCII))
+        assertEquals("fmt ", String(wav, 12, 4, Charsets.US_ASCII))
+        assertEquals("data", String(wav, 36, 4, Charsets.US_ASCII))
+
+        val buf = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(16, buf.getInt(16))
+        assertEquals(1.toShort(), buf.getShort(20)) // PCM
+        assertEquals(1.toShort(), buf.getShort(22)) // Mono
+        assertEquals(24000, buf.getInt(24))
+        assertEquals(16.toShort(), buf.getShort(34)) // bits per sample
+        assertEquals(samples.size * 2, buf.getInt(40))
+
+        // Check clipping and NaN sanitization
+        assertEquals((-32767).toShort(), buf.getShort(44))
+        assertEquals(32767.toShort(), buf.getShort(44 + 8))
+        assertEquals(0.toShort(), buf.getShort(44 + 10))
+    }
+
+    @Test
+    fun concatenatesChunksWithSilenceGap() {
+        val a = floatArrayOf(0.2f, 0.3f)
+        val b = floatArrayOf(0.4f, 0.5f, 0.6f)
+        val merged = WavWriter.concatWithSilence(listOf(a, b), sampleRate = 1000, silenceMs = 10)
+        // 2 + 10 + 3 = 15
+        assertEquals(15, merged.size)
+        assertEquals(0.2f, merged[0], 0.0001f)
+        assertTrue((2 until 12).all { merged[it] == 0f })
+        assertEquals(0.6f, merged[14], 0.0001f)
+    }
+}

@@ -17,6 +17,8 @@ import com.voxareader.app.tts.AndroidSystemTtsEngine
 import com.voxareader.app.tts.AudioCacheManager
 import com.voxareader.app.tts.EdgeTtsEngine
 import com.voxareader.app.tts.GoogleCloudTtsEngine
+import com.voxareader.app.tts.SupertonicModelManager
+import com.voxareader.app.tts.SupertonicOfflineTtsEngine
 import com.voxareader.app.tts.TtsOrchestrator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +44,10 @@ class VoxaReaderApp : Application() {
         private set
     lateinit var systemTtsEngine: AndroidSystemTtsEngine
         private set
+    lateinit var supertonicModelManager: SupertonicModelManager
+        private set
+    lateinit var supertonicOfflineTtsEngine: SupertonicOfflineTtsEngine
+        private set
     lateinit var ttsOrchestrator: TtsOrchestrator
         private set
     lateinit var playbackController: PlaybackController
@@ -51,6 +57,9 @@ class VoxaReaderApp : Application() {
 
     @Volatile
     private var cachedGoogleApiKey: String = ""
+
+    @Volatile
+    private var cachedSupertonicSteps: Int = 5
 
     override fun onCreate() {
         super.onCreate()
@@ -62,21 +71,27 @@ class VoxaReaderApp : Application() {
         appScope.launch {
             settingsRepository.settingsFlow.collect { s ->
                 cachedGoogleApiKey = s.googleApiKey
+                cachedSupertonicSteps = s.supertonicSteps
             }
         }
 
         edgeTtsEngine = EdgeTtsEngine()
         googleCloudTtsEngine = GoogleCloudTtsEngine(apiKeyProvider = { cachedGoogleApiKey })
         systemTtsEngine = AndroidSystemTtsEngine(this)
+        supertonicModelManager = SupertonicModelManager(File(filesDir, "models/supertonic-3"))
+        supertonicOfflineTtsEngine = SupertonicOfflineTtsEngine(
+            modelManager = supertonicModelManager,
+            numStepsProvider = { cachedSupertonicSteps },
+        )
 
         ttsOrchestrator = TtsOrchestrator(
             cacheManager = audioCacheManager,
             edgeEngine = edgeTtsEngine,
             googleEngine = googleCloudTtsEngine,
             systemEngine = systemTtsEngine,
-            supertonicEngine = null,
+            supertonicEngine = supertonicOfflineTtsEngine,
             isNetworkAvailable = ::isNetworkConnected,
-            isSupertonicReady = { false },
+            isSupertonicReady = { supertonicModelManager.isModelReady() },
             settingsProvider = { settingsRepository.currentSettings() },
             rulesProvider = { database.pronunciationRuleDao().getEnabledRules() },
         )
