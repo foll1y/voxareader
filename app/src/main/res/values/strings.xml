@@ -4,4 +4,10 @@
     <string name="process_text_label">Озвучить в VoxaReader</string>
     <string name="playback_channel_name">Воспроизведение</string>
     <string name="playback_channel_description">Фоновое чтение статей и книг вслух</string>
+    <plurals name="materials_count">
+        <item quantity="one">%d материал</item>
+        <item quantity="few">%d материала</item>
+        <item quantity="many">%d материалов</item>
+        <item quantity="other">%d материалов</item>
+    </plurals>
 </resources>

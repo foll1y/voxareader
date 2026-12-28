@@ -15,6 +15,8 @@ data class SynthesisResult(
     val engineUsed: TtsEngineChoice,
     val fromCache: Boolean,
     val badgeLabel: String,
+    val voiceLabel: String = "",
+    val isFallback: Boolean = false,
 )
 
 sealed class PlaybackEngineStatus {
@@ -68,8 +70,37 @@ object VoiceCatalog {
         VoiceOption("ru-RU-Wavenet-E", "WaveNet E (жен., RU)", "ru", TtsEngineChoice.GOOGLE_CLOUD),
     )
 
-    val supertonicSpeakers = (0..9).map { sid ->
-        VoiceOption(sid.toString(), "Голос ${sid + 1} (Supertonic 3)", "multi", TtsEngineChoice.SUPERTONIC_OFFLINE)
+    private val supertonicSpeakerNames = listOf(
+        "1 · Анна (мягкий)",
+        "2 · Максим (спокойный)",
+        "3 · Елена (диктор)",
+        "4 · Дмитрий (глубокий)",
+        "5 · Ольга (тёплый)",
+        "6 · Иван (нейтральный)",
+        "7 · София (яркий)",
+        "8 · Алексей (ровный)",
+        "9 · Артём (низкий)",
+        "10 · Дарья (живой)",
+    )
+
+    val supertonicSpeakers = supertonicSpeakerNames.mapIndexed { sid, label ->
+        VoiceOption(sid.toString(), label, "multi", TtsEngineChoice.SUPERTONIC_OFFLINE)
+    }
+
+    fun shortVoiceLabel(engine: TtsEngineChoice, voiceId: String): String = when (engine) {
+        TtsEngineChoice.SUPERTONIC_OFFLINE -> {
+            val idx = (voiceId.toIntOrNull() ?: 0).coerceIn(0, supertonicSpeakers.lastIndex)
+            supertonicSpeakers[idx].label.substringBefore(" (")
+        }
+        TtsEngineChoice.EDGE -> {
+            edgeVoices.firstOrNull { it.id == voiceId }?.label?.substringBefore(" (")
+                ?: voiceId.substringAfterLast('-').removeSuffix("Neural").removeSuffix("Multilingual")
+        }
+        TtsEngineChoice.GOOGLE_CLOUD -> {
+            googleVoices.firstOrNull { it.id == voiceId }?.label?.substringBefore(" (")?.replace(" — ", " ")
+                ?: voiceId.substringAfter("ru-RU-").substringAfter("en-US-")
+        }
+        TtsEngineChoice.SYSTEM_ANDROID -> "Системный голос"
     }
 
     fun resolveEdgeVoice(configuredVoiceId: String, language: String): String {

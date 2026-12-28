@@ -27,6 +27,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.voxareader.app.R
 import com.voxareader.app.VoxaReaderApp
+import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -55,6 +56,9 @@ data class PlaybackUiState(
     val isLoading: Boolean = false,
     val speed: Float = 1.0f,
     val engineBadge: String = "",
+    val activeEngine: TtsEngineChoice? = null,
+    val activeVoiceLabel: String = "",
+    val isFallbackEngine: Boolean = false,
     val bufferedAheadCount: Int = 0,
     val bufferTargetCount: Int = 0,
     val isBufferingAhead: Boolean = false,
@@ -150,6 +154,7 @@ class PlaybackService : MediaSessionService() {
             },
             saveSpeed = { speed -> app.settingsRepository.setPlaybackSpeed(speed) },
             onIdleStopForeground = { stopForegroundIfIdle() },
+            settingsFlow = app.settingsRepository.settingsFlow,
         )
         destroyFlagCallback = { controllerDestroyed = true }
 
@@ -232,6 +237,10 @@ class PlaybackService : MediaSessionService() {
             ACTION_REFRESH_QUEUE -> {
                 val restartCurrent = nonNullIntent.getBooleanExtra(EXTRA_RESTART_CURRENT, false)
                 sessionController.refreshQueue(restartCurrent)
+            }
+            ACTION_RESET_TTS -> {
+                val clearDocCache = nonNullIntent.getBooleanExtra(EXTRA_CLEAR_DOC_CACHE, false)
+                sessionController.resetTtsSession(clearDocCache)
             }
             ACTION_STOP_IF_DOCUMENT -> {
                 val docId = nonNullIntent.getLongExtra(EXTRA_DOCUMENT_ID, -1L)
@@ -410,6 +419,7 @@ class PlaybackService : MediaSessionService() {
         const val ACTION_SET_SPEED = "com.voxareader.app.action.SET_SPEED"
         const val ACTION_SET_SLEEP_TIMER = "com.voxareader.app.action.SET_SLEEP_TIMER"
         const val ACTION_REFRESH_QUEUE = "com.voxareader.app.action.REFRESH_QUEUE"
+        const val ACTION_RESET_TTS = "com.voxareader.app.action.RESET_TTS"
         const val ACTION_STOP_IF_DOCUMENT = "com.voxareader.app.action.STOP_IF_DOCUMENT"
         const val ACTION_STOP = "com.voxareader.app.action.STOP"
 
@@ -420,6 +430,7 @@ class PlaybackService : MediaSessionService() {
         const val EXTRA_SPEED = "extra_speed"
         const val EXTRA_SLEEP_TIMER_OPTION = "extra_sleep_timer_option"
         const val EXTRA_RESTART_CURRENT = "extra_restart_current"
+        const val EXTRA_CLEAR_DOC_CACHE = "clear_doc_cache"
 
         fun paragraphMediaId(docId: Long, paragraphIndex: Int): String =
             PlaybackQueueManager.paragraphMediaId(docId, paragraphIndex)

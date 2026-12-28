@@ -68,6 +68,14 @@ class PlaybackController(private val context: Context) {
         startServiceSafely(intent)
     }
 
+    fun resetTtsSession(clearDocCache: Boolean = false) {
+        if (state.value.documentId == null) return
+        val intent = createIntent(PlaybackService.ACTION_RESET_TTS).apply {
+            putExtra(PlaybackService.EXTRA_CLEAR_DOC_CACHE, clearDocCache)
+        }
+        startServiceSafely(intent)
+    }
+
     fun stopIfDocument(documentId: Long) {
         if (state.value.documentId != documentId) return
         val intent = createIntent(PlaybackService.ACTION_STOP_IF_DOCUMENT).apply {

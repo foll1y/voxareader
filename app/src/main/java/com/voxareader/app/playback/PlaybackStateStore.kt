@@ -37,12 +37,21 @@ class PlaybackStateStore(
         }
     }
 
-    fun setParagraphReady(isPlaying: Boolean, engineBadge: String) {
+    fun setParagraphReady(
+        isPlaying: Boolean,
+        engineBadge: String,
+        activeEngine: com.voxareader.app.data.prefs.TtsEngineChoice? = null,
+        activeVoiceLabel: String = "",
+        isFallbackEngine: Boolean = false,
+    ) {
         update {
             it.copy(
                 isLoading = false,
                 isPlaying = isPlaying,
                 engineBadge = engineBadge,
+                activeEngine = activeEngine ?: it.activeEngine,
+                activeVoiceLabel = activeVoiceLabel.ifBlank { it.activeVoiceLabel },
+                isFallbackEngine = isFallbackEngine,
                 bufferedAheadCount = 0,
                 errorMessage = null,
             )
@@ -61,6 +70,9 @@ class PlaybackStateStore(
         totalParagraphs: Int,
         engineBadge: String?,
         bufferedAheadCount: Int,
+        activeEngine: com.voxareader.app.data.prefs.TtsEngineChoice? = null,
+        activeVoiceLabel: String = "",
+        isFallbackEngine: Boolean = false,
     ) {
         update {
             it.copy(
@@ -71,6 +83,9 @@ class PlaybackStateStore(
                 totalParagraphs = totalParagraphs,
                 isLoading = false,
                 engineBadge = engineBadge ?: it.engineBadge,
+                activeEngine = activeEngine ?: it.activeEngine,
+                activeVoiceLabel = activeVoiceLabel.ifBlank { it.activeVoiceLabel },
+                isFallbackEngine = isFallbackEngine,
                 bufferedAheadCount = bufferedAheadCount,
                 errorMessage = null,
             )
@@ -95,6 +110,19 @@ class PlaybackStateStore(
                 bufferedAheadCount = 0,
                 bufferTargetCount = 0,
                 isBufferingAhead = false,
+            )
+        }
+    }
+
+    fun setResetWaiting(isLoading: Boolean = false) {
+        update {
+            it.copy(
+                isPlaying = false,
+                isLoading = isLoading,
+                bufferedAheadCount = 0,
+                bufferTargetCount = 0,
+                isBufferingAhead = false,
+                errorMessage = null,
             )
         }
     }

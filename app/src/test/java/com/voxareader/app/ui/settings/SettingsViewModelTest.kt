@@ -121,7 +121,7 @@ class SettingsViewModelTest {
         vm.setTtsEngine(TtsEngineChoice.SUPERTONIC_OFFLINE)
         advanceUntilIdle()
         assertEquals(TtsEngineChoice.SUPERTONIC_OFFLINE, vm.uiState.value.settings.ttsEngine)
-        assertEquals(listOf(true), refreshed)
+        assertEquals(emptyList<Boolean>(), refreshed)
 
         vm.setGoogleApiKey("my-secret-key")
         advanceUntilIdle()

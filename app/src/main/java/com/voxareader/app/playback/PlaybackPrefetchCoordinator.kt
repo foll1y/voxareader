@@ -186,6 +186,9 @@ class PlaybackPrefetchCoordinator(
                         badgeLabel = synth.badgeLabel,
                         file = synth.file,
                         pauseFile = pauseFile,
+                        engineUsed = synth.engineUsed,
+                        voiceLabel = synth.voiceLabel,
+                        isFallback = synth.isFallback,
                     )
                     if (nextIdx > diskBufferedUpToIndex) {
                         diskBufferedUpToIndex = nextIdx

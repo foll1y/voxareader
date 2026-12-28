@@ -26,6 +26,11 @@ class PlaybackCacheCoordinator(
         refreshCachedCount(docId)
     }
 
+    suspend fun clearDocumentCache(docId: Long) {
+        cacheManager.deleteDocumentCache(docId)
+        refreshCachedCount(docId)
+    }
+
     fun resolvePauseSampleRate(file: File, engineUsed: TtsEngineChoice): Int {
         val wavRate = if (file.extension.equals("wav", ignoreCase = true)) {
             WavWriter.readWavSampleRate(file)

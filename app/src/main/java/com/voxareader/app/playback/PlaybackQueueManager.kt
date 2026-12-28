@@ -41,16 +41,25 @@ interface PlaybackMediaPlayer {
  * Owns queue generation numbering, queued media ID bookkeeping, per-paragraph badges/files,
  * and timeline trimming/seeking operations.
  */
+data class QueuedSourceMeta(
+    val badgeLabel: String,
+    val engineUsed: com.voxareader.app.data.prefs.TtsEngineChoice? = null,
+    val voiceLabel: String = "",
+    val isFallback: Boolean = false,
+)
+
 class PlaybackQueueManager {
     var queueGeneration: Long = 0L
         private set
     var queuedUpToIndex: Int = -1
     private val queuedBadges = mutableMapOf<Int, String>()
+    private val queuedSources = mutableMapOf<Int, QueuedSourceMeta>()
     private val queuedFiles = mutableMapOf<Int, File>()
 
     fun resetQueue(): Long {
         queueGeneration++
         queuedBadges.clear()
+        queuedSources.clear()
         queuedFiles.clear()
         queuedUpToIndex = -1
         return queueGeneration
@@ -63,18 +72,36 @@ class PlaybackQueueManager {
 
     fun badgeFor(paragraphIndex: Int): String? = queuedBadges[paragraphIndex]
 
+    fun sourceFor(paragraphIndex: Int): QueuedSourceMeta? = queuedSources[paragraphIndex]
+
     fun fileFor(paragraphIndex: Int): File? = queuedFiles[paragraphIndex]
 
-    fun markParagraphQueued(paragraphIndex: Int, badgeLabel: String, file: File) {
+    fun markParagraphQueued(
+        paragraphIndex: Int,
+        badgeLabel: String,
+        file: File,
+        engineUsed: com.voxareader.app.data.prefs.TtsEngineChoice? = null,
+        voiceLabel: String = "",
+        isFallback: Boolean = false,
+    ) {
         queuedBadges[paragraphIndex] = badgeLabel
+        queuedSources[paragraphIndex] = QueuedSourceMeta(badgeLabel, engineUsed, voiceLabel, isFallback)
         queuedFiles[paragraphIndex] = file
         if (paragraphIndex > queuedUpToIndex) {
             queuedUpToIndex = paragraphIndex
         }
     }
 
-    fun replaceCurrentItem(paragraphIndex: Int, badgeLabel: String, file: File) {
+    fun replaceCurrentItem(
+        paragraphIndex: Int,
+        badgeLabel: String,
+        file: File,
+        engineUsed: com.voxareader.app.data.prefs.TtsEngineChoice? = null,
+        voiceLabel: String = "",
+        isFallback: Boolean = false,
+    ) {
         queuedBadges[paragraphIndex] = badgeLabel
+        queuedSources[paragraphIndex] = QueuedSourceMeta(badgeLabel, engineUsed, voiceLabel, isFallback)
         queuedFiles[paragraphIndex] = file
         queuedUpToIndex = paragraphIndex
     }
@@ -101,6 +128,9 @@ class PlaybackQueueManager {
         badgeLabel: String,
         file: File,
         pauseFile: File?,
+        engineUsed: com.voxareader.app.data.prefs.TtsEngineChoice? = null,
+        voiceLabel: String = "",
+        isFallback: Boolean = false,
     ): Int {
         if (pauseFile != null) {
             player.addMediaItem(
@@ -116,7 +146,7 @@ class PlaybackQueueManager {
         val mediaItem = buildParagraphItem(doc, totalParagraphs, paragraphIndex, badgeLabel, file)
         val paragraphItemIndex = player.mediaItemCount
         player.addMediaItem(mediaItem)
-        markParagraphQueued(paragraphIndex, badgeLabel, file)
+        markParagraphQueued(paragraphIndex, badgeLabel, file, engineUsed, voiceLabel, isFallback)
         return paragraphItemIndex
     }
 
@@ -152,6 +182,7 @@ class PlaybackQueueManager {
             player.removeMediaItems(curPos + 1, player.mediaItemCount)
         }
         queuedBadges.keys.retainAll { it <= currentIndex }
+        queuedSources.keys.retainAll { it <= currentIndex }
         queuedFiles.keys.retainAll { it <= currentIndex }
         queuedUpToIndex = currentIndex
         return gen
@@ -182,6 +213,7 @@ class PlaybackQueueManager {
                 if (p != null && p > lastIdx) lastIdx = p
             }
             queuedBadges.keys.retainAll { it <= lastIdx }
+            queuedSources.keys.retainAll { it <= lastIdx }
             queuedFiles.keys.retainAll { it <= lastIdx }
             queuedUpToIndex = lastIdx
         }

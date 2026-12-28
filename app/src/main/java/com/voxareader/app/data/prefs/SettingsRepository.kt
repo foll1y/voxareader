@@ -31,6 +31,12 @@ enum class ThemeMode(val displayName: String) {
     LIGHT("Светлая"),
 }
 
+enum class ReaderTapMode(val label: String) {
+    IMMERSIVE("Скрыть панели"),
+    NONE("Ничего"),
+    PLAY("Озвучить абзац"),
+}
+
 enum class ParagraphPausePreset(
     val ms: Int,
     val label: String,
@@ -77,6 +83,7 @@ data class AppSettings(
     val focusReadingDimming: Boolean = true,
     val readerFontSizeSp: Int = 18,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val readerTapMode: ReaderTapMode = ReaderTapMode.IMMERSIVE,
 )
 
 class SettingsRepository internal constructor(
@@ -100,6 +107,7 @@ class SettingsRepository internal constructor(
         val FOCUS_READING_DIMMING = booleanPreferencesKey("focus_reading_dimming")
         val READER_FONT_SIZE_SP = intPreferencesKey("reader_font_size_sp")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val READER_TAP_MODE = stringPreferencesKey("reader_tap_mode")
     }
 
     private val apiKeyFlow = MutableStateFlow(apiKeyStore.read())
@@ -133,6 +141,9 @@ class SettingsRepository internal constructor(
             themeMode = prefs[Keys.THEME_MODE]
                 ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
                 ?: ThemeMode.SYSTEM,
+            readerTapMode = prefs[Keys.READER_TAP_MODE]
+                ?.let { runCatching { ReaderTapMode.valueOf(it) }.getOrNull() }
+                ?: ReaderTapMode.IMMERSIVE,
         )
     }
 
@@ -249,5 +260,9 @@ class SettingsRepository internal constructor(
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setReaderTapMode(mode: ReaderTapMode) {
+        context.dataStore.edit { it[Keys.READER_TAP_MODE] = mode.name }
     }
 }

@@ -9,13 +9,18 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -26,6 +31,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -84,6 +90,18 @@ fun WebViewExtractorScreen(
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var thirdPartyCookiesEnabled by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+    var isExtracting by remember { mutableStateOf(false) }
+    var canGoBack by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = canGoBack) {
+        val wv = webViewRef
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+            canGoBack = wv.canGoBack()
+        } else {
+            canGoBack = false
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -123,6 +141,7 @@ fun WebViewExtractorScreen(
             clearFormData()
             clearHistory()
         }
+        canGoBack = false
         scope.launch {
             snackbarHostState.showSnackbar("Cookies и данные браузера очищены")
         }
@@ -137,54 +156,68 @@ fun WebViewExtractorScreen(
 
     fun extractFullArticle() {
         val wv = webViewRef ?: return
+        if (isExtracting) return
+        isExtracting = true
         wv.evaluateJavascript(WebViewPageExtractor.EXTRACT_PAGE_JS) { jsResult ->
             val payload = WebViewPageExtractor.decodePayload(jsResult)
             if (payload.html.isBlank() && payload.text.isBlank()) {
+                isExtracting = false
                 scope.launch { snackbarHostState.showSnackbar("Страница ещё не загрузилась") }
                 return@evaluateJavascript
             }
             scope.launch {
-                val parsed = withContext(Dispatchers.Default) {
-                    WebViewPageExtractor.extractDocument(
-                        html = payload.html,
-                        innerText = payload.text,
-                        url = currentUrl,
-                        fallbackTitle = currentTitle.takeIf { it.isNotBlank() },
-                    )
+                try {
+                    val parsed = withContext(Dispatchers.Default) {
+                        WebViewPageExtractor.extractDocument(
+                            html = payload.html,
+                            innerText = payload.text,
+                            url = currentUrl,
+                            fallbackTitle = currentTitle.takeIf { it.isNotBlank() },
+                        )
+                    }
+                    if (parsed == null) {
+                        snackbarHostState.showSnackbar(
+                            "Не удалось извлечь текст статьи. Подождите загрузки или выделите текст вручную и нажмите «Выделенное»",
+                        )
+                        return@launch
+                    }
+                    val id = withContext(Dispatchers.IO) { app.saveParsedDocument(parsed) }
+                    onDocumentSaved(id)
+                } finally {
+                    isExtracting = false
                 }
-                if (parsed == null) {
-                    snackbarHostState.showSnackbar(
-                        "Не удалось извлечь текст статьи. Подождите загрузки или выделите текст вручную и нажмите «Выделенное»",
-                    )
-                    return@launch
-                }
-                val id = withContext(Dispatchers.IO) { app.saveParsedDocument(parsed) }
-                onDocumentSaved(id)
             }
         }
     }
 
     fun extractSelection() {
         val wv = webViewRef ?: return
+        if (isExtracting) return
+        isExtracting = true
         wv.evaluateJavascript(WebViewPageExtractor.EXTRACT_SELECTION_JS) { jsSel ->
             val selection = WebViewPageExtractor.decodeSelection(jsSel).trim()
             if (selection.isBlank()) {
+                isExtracting = false
                 scope.launch {
                     snackbarHostState.showSnackbar("Сначала выделите нужный фрагмент текста на странице")
                 }
                 return@evaluateJavascript
             }
             scope.launch {
-                val parsed = withContext(Dispatchers.Default) {
-                    ArticleExtractor.extractFromPlainText(
-                        rawText = selection,
-                        title = currentTitle.takeIf { it.isNotBlank() },
-                        sourceUrl = currentUrl,
-                        sourceType = SourceType.ARTICLE,
-                    )
+                try {
+                    val parsed = withContext(Dispatchers.Default) {
+                        ArticleExtractor.extractFromPlainText(
+                            rawText = selection,
+                            title = currentTitle.takeIf { it.isNotBlank() },
+                            sourceUrl = currentUrl,
+                            sourceType = SourceType.ARTICLE,
+                        )
+                    }
+                    val id = withContext(Dispatchers.IO) { app.saveParsedDocument(parsed) }
+                    onDocumentSaved(id)
+                } finally {
+                    isExtracting = false
                 }
-                val id = withContext(Dispatchers.IO) { app.saveParsedDocument(parsed) }
-                onDocumentSaved(id)
             }
         }
     }
@@ -193,7 +226,19 @@ fun WebViewExtractorScreen(
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        onClick = {
+                            val wv = webViewRef
+                            if (wv != null && wv.canGoBack()) {
+                                wv.goBack()
+                                canGoBack = wv.canGoBack()
+                            } else {
+                                canGoBack = false
+                                onBack()
+                            }
+                        },
+                        modifier = Modifier.size(48.dp),
+                    ) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад")
                     }
                 },
@@ -209,11 +254,17 @@ fun WebViewExtractorScreen(
                     )
                 },
                 actions = {
-                    IconButton(onClick = { webViewRef?.reload() }) {
+                    IconButton(
+                        onClick = { webViewRef?.reload() },
+                        modifier = Modifier.size(48.dp),
+                    ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
                     }
                     Box {
-                        IconButton(onClick = { showMenu = true }) {
+                        IconButton(
+                            onClick = { showMenu = true },
+                            modifier = Modifier.size(48.dp),
+                        ) {
                             Icon(Icons.Rounded.MoreVert, contentDescription = "Меню")
                         }
                         DropdownMenu(
@@ -251,22 +302,36 @@ fun WebViewExtractorScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .navigationBarsPadding()
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Button(
                         onClick = ::extractFullArticle,
+                        enabled = !isExtracting,
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.AutoMirrored.Rounded.Article, contentDescription = null)
-                        Text("  Извлечь статью", maxLines = 1)
+                        if (isExtracting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Извлечение…", maxLines = 1)
+                        } else {
+                            Icon(Icons.AutoMirrored.Rounded.Article, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Извлечь статью", maxLines = 1)
+                        }
                     }
                     OutlinedButton(
                         onClick = ::extractSelection,
+                        enabled = !isExtracting,
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.TextSnippet, contentDescription = null)
-                        Text("  Выделенное", maxLines = 1)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Выделенное", maxLines = 1)
                     }
                 }
             }
@@ -318,6 +383,7 @@ fun WebViewExtractorScreen(
                                     currentUrl = url
                                     urlBarText = WebViewSecurityPolicy.sanitizeUrlForDisplay(url)
                                 }
+                                canGoBack = view?.canGoBack() == true
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
@@ -326,7 +392,13 @@ fun WebViewExtractorScreen(
                                     urlBarText = WebViewSecurityPolicy.sanitizeUrlForDisplay(url)
                                 }
                                 view?.title?.let { if (it.isNotBlank()) currentTitle = it }
+                                canGoBack = view?.canGoBack() == true
                                 CookieManager.getInstance().flush()
+                            }
+
+                            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                super.doUpdateVisitedHistory(view, url, isReload)
+                                canGoBack = view?.canGoBack() == true
                             }
                         }
                         loadUrl(safeInitialUrl)

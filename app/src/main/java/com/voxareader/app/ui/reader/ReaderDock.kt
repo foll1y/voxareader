@@ -56,6 +56,7 @@ internal fun ReaderGlassDock(
     isDownloading: Boolean,
     isDocCached: Boolean,
     engineLabel: String,
+    isFallbackEngine: Boolean = false,
     speed: Float,
     sleepTimerLabel: String?,
     hasChapters: Boolean,
@@ -66,10 +67,14 @@ internal fun ReaderGlassDock(
     onPrev: () -> Unit,
     onTogglePlay: () -> Unit,
     onNext: () -> Unit,
-    onListClick: () -> Unit,
-    speedDropdown: @Composable () -> Unit,
-    sleepDropdown: @Composable () -> Unit,
+    onRightActionClick: () -> Unit,
 ) {
+    val chipAccent = if (isFallbackEngine) {
+        MaterialTheme.colorScheme.error
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -85,96 +90,101 @@ internal fun ReaderGlassDock(
             Surface(
                 onClick = onTtsChipClick,
                 shape = CircleShape,
-                color = MaterialTheme.voxaColors.glassSurface,
-                border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
+                color = if (isFallbackEngine) {
+                    MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f)
+                } else {
+                    MaterialTheme.voxaColors.glassSurface
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (isFallbackEngine) chipAccent.copy(alpha = 0.65f) else MaterialTheme.voxaColors.glassBorder,
+                ),
                 shadowElevation = 6.dp,
+                modifier = Modifier.weight(1f, fill = false),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     EqualizerBars(
                         isPlaying = isPlaying,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = chipAccent,
                     )
                     Text(
                         text = engineLabel,
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (isFallbackEngine) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Icon(
                         imageVector = Icons.Rounded.KeyboardArrowDown,
                         contentDescription = "Выбрать источник TTS",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (isFallbackEngine) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(16.dp),
                     )
                 }
             }
 
+            Spacer(Modifier.size(8.dp))
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Box {
-                    Surface(
-                        onClick = onSpeedClick,
-                        shape = CircleShape,
-                        color = MaterialTheme.voxaColors.glassSurface,
-                        border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
-                        shadowElevation = 6.dp,
-                    ) {
-                        Text(
-                            text = "${speed}×",
-                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
-                        )
-                    }
-                    speedDropdown()
+                Surface(
+                    onClick = onSpeedClick,
+                    shape = CircleShape,
+                    color = MaterialTheme.voxaColors.glassSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
+                    shadowElevation = 6.dp,
+                ) {
+                    Text(
+                        text = "${speed}×",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    )
                 }
-                Box {
-                    Surface(
-                        onClick = onSleepClick,
-                        shape = CircleShape,
-                        color = MaterialTheme.voxaColors.glassSurface,
-                        border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
-                        shadowElevation = 6.dp,
+                Surface(
+                    onClick = onSleepClick,
+                    shape = CircleShape,
+                    color = MaterialTheme.voxaColors.glassSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
+                    shadowElevation = 6.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(
+                            horizontal = if (sleepTimerLabel != null) 11.dp else 10.dp,
+                            vertical = 10.dp,
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(
-                                horizontal = if (sleepTimerLabel != null) 10.dp else 8.dp,
-                                vertical = 7.dp,
-                            ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Bedtime,
-                                contentDescription = "Таймер сна",
-                                tint = if (sleepTimerLabel != null) {
-                                    MaterialTheme.voxaColors.bookmark
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.size(17.dp),
+                        Icon(
+                            imageVector = Icons.Rounded.Bedtime,
+                            contentDescription = "Таймер сна",
+                            tint = if (sleepTimerLabel != null) {
+                                MaterialTheme.voxaColors.bookmark
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(17.dp),
+                        )
+                        if (sleepTimerLabel != null) {
+                            Text(
+                                text = sleepTimerLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.voxaColors.bookmark,
+                                maxLines = 1,
                             )
-                            if (sleepTimerLabel != null) {
-                                Text(
-                                    text = sleepTimerLabel,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.voxaColors.bookmark,
-                                    maxLines = 1,
-                                )
-                            }
                         }
                     }
-                    sleepDropdown()
                 }
             }
         }
 
-        // Row 2: Floating Glass Transport Pill
+        // Row 2: Floating Glass Transport Pill (all >= 48dp touch targets)
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = MaterialTheme.voxaColors.glassSurface,
@@ -185,13 +195,13 @@ internal fun ReaderGlassDock(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 IconButton(
                     onClick = onDownloadClick,
-                    modifier = Modifier.size(40.dp),
+                    modifier = Modifier.size(48.dp),
                 ) {
                     if (isDownloading) {
                         CircularProgressIndicator(
@@ -211,11 +221,11 @@ internal fun ReaderGlassDock(
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     IconButton(
                         onClick = onPrev,
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.SkipPrevious,
@@ -252,7 +262,7 @@ internal fun ReaderGlassDock(
 
                     IconButton(
                         onClick = onNext,
-                        modifier = Modifier.size(40.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.SkipNext,
@@ -264,15 +274,23 @@ internal fun ReaderGlassDock(
                 }
 
                 IconButton(
-                    onClick = onListClick,
-                    modifier = Modifier.size(40.dp),
+                    onClick = onRightActionClick,
+                    modifier = Modifier.size(48.dp),
                 ) {
-                    Icon(
-                        imageVector = if (hasChapters) Icons.AutoMirrored.Rounded.List else Icons.Rounded.Bookmarks,
-                        contentDescription = if (hasChapters) "Оглавление" else "Закладки",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp),
-                    )
+                    if (hasChapters) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.List,
+                            contentDescription = "Оглавление",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    } else {
+                        Text(
+                            text = "Aa",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }

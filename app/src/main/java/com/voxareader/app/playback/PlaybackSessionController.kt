@@ -4,6 +4,7 @@ import com.voxareader.app.data.db.DocumentEntity
 import com.voxareader.app.data.db.ParagraphEntity
 import com.voxareader.app.data.prefs.AppSettings
 import com.voxareader.app.data.prefs.ParagraphPausePreset
+import com.voxareader.app.data.prefs.TtsEngineChoice
 import com.voxareader.app.tts.SynthesisPriority
 import com.voxareader.app.tts.TtsOrchestrator
 import kotlinx.coroutines.CancellationException
@@ -11,9 +12,29 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+
+data class TtsConfigSignature(
+    val ttsEngine: TtsEngineChoice,
+    val edgeVoiceId: String,
+    val googleVoiceId: String,
+    val supertonicSpeakerId: Int,
+    val supertonicSteps: Int,
+)
+
+fun AppSettings.toTtsConfigSignature(): TtsConfigSignature = TtsConfigSignature(
+    ttsEngine = ttsEngine,
+    edgeVoiceId = edgeVoiceId,
+    googleVoiceId = googleVoiceId,
+    supertonicSpeakerId = supertonicSpeakerId,
+    supertonicSteps = supertonicSteps,
+)
 
 /**
  * Pure-Kotlin playback session coordinator encapsulating document loading, synthesis,
@@ -34,6 +55,7 @@ class PlaybackSessionController(
     private val saveProgress: suspend (docId: Long, paragraphIndex: Int, chapterIndex: Int) -> Unit,
     private val saveSpeed: suspend (Float) -> Unit,
     private val onIdleStopForeground: () -> Unit = {},
+    private val settingsFlow: Flow<AppSettings>? = null,
 ) {
     private var currentDocument: DocumentEntity? = null
     private var paragraphs: List<ParagraphEntity> = emptyList()
@@ -49,6 +71,8 @@ class PlaybackSessionController(
 
     private var startJob: Job? = null
     private var playJob: Job? = null
+    private var resetJob: Job? = null
+    private var settingsWatchJob: Job? = null
     private var sleepTimerJob: Job? = null
 
     fun activeDocumentId(): Long? = currentDocument?.id
@@ -64,6 +88,19 @@ class PlaybackSessionController(
             currentPauseMs = settings.paragraphPauseMs
             player.setSpeed(currentSpeed)
             stateStore.setSpeed(currentSpeed)
+        }
+        val flow = settingsFlow ?: return
+        settingsWatchJob?.cancel()
+        settingsWatchJob = scope.launch {
+            flow
+                .map { it.toTtsConfigSignature() }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    if (!destroyed && currentDocument != null) {
+                        resetTtsSession(clearDocCache = false)
+                    }
+                }
         }
     }
 
@@ -204,7 +241,14 @@ class PlaybackSessionController(
                         file = synth.file,
                     )
                     currentAudioFile = synth.file
-                    queueManager.replaceCurrentItem(clamped, synth.badgeLabel, synth.file)
+                    queueManager.replaceCurrentItem(
+                        paragraphIndex = clamped,
+                        badgeLabel = synth.badgeLabel,
+                        file = synth.file,
+                        engineUsed = synth.engineUsed,
+                        voiceLabel = synth.voiceLabel,
+                        isFallback = synth.isFallback,
+                    )
                     prefetchCoordinator.resetDiskBuffer(clamped)
 
                     player.setVolume(1.0f)
@@ -218,6 +262,9 @@ class PlaybackSessionController(
                     stateStore.setParagraphReady(
                         isPlaying = player.isPlaying,
                         engineBadge = synth.badgeLabel,
+                        activeEngine = synth.engineUsed,
+                        activeVoiceLabel = synth.voiceLabel,
+                        isFallbackEngine = synth.isFallback,
                     )
 
                     scope.launch(ioDispatcher) {
@@ -317,11 +364,52 @@ class PlaybackSessionController(
         }
     }
 
+    fun resetTtsSession(clearDocCache: Boolean = false) {
+        if (destroyed) return
+        val doc = currentDocument ?: return
+        if (paragraphs.isEmpty()) return
+        val targetIndex = currentIndex.coerceIn(0, paragraphs.lastIndex)
+        val wasPlaying = player.isPlaying || player.playWhenReady
+
+        resetJob?.cancel()
+        playJob?.cancel()
+        prefetchCoordinator.cancelAll()
+        queueManager.resetQueue()
+        prefetchCoordinator.resetDiskBuffer(-1)
+        ttsOrchestrator.cancelForDocument(doc.id, includeRunning = true)
+        headerRetriedIndex = -1
+        playerErrorRetriedIndex = -1
+        currentAudioFile = null
+
+        player.stop()
+        player.clearMediaItems()
+
+        if (clearDocCache) {
+            stateStore.setResetWaiting(isLoading = wasPlaying)
+            resetJob = scope.launch {
+                withContext(ioDispatcher) {
+                    cacheCoordinator.clearDocumentCache(doc.id)
+                }
+                if (destroyed || currentDocument?.id != doc.id) return@launch
+                if (wasPlaying) {
+                    playFromParagraph(targetIndex, autoPlay = true)
+                } else {
+                    stateStore.setResetWaiting(isLoading = false)
+                }
+            }
+        } else {
+            if (wasPlaying) {
+                playFromParagraph(targetIndex, autoPlay = true)
+            } else {
+                stateStore.setResetWaiting(isLoading = false)
+            }
+        }
+    }
+
     fun refreshQueue(restartCurrent: Boolean) {
         if (destroyed || currentDocument == null || paragraphs.isEmpty()) return
         if (restartCurrent) {
-            val shouldPlay = player.isPlaying || player.playWhenReady
-            playFromParagraph(currentIndex, autoPlay = shouldPlay)
+            resetTtsSession(clearDocCache = false)
         } else {
             prefetchCoordinator.cancelAll()
             val gen = queueManager.clearUpcomingQueue(player, currentIndex)
@@ -350,6 +438,7 @@ class PlaybackSessionController(
             headerRetriedIndex = -1
             playerErrorRetriedIndex = -1
             currentAudioFile = queueManager.fileFor(newIndex)
+            val source = queueManager.sourceFor(newIndex)
             val buffered = (maxOf(queueManager.queuedUpToIndex, prefetchCoordinator.diskBufferedUpToIndex) - newIndex)
                 .coerceAtLeast(0)
             stateStore.setParagraphTransition(
@@ -358,8 +447,11 @@ class PlaybackSessionController(
                 chapterIndex = paragraph.chapterIndex,
                 paragraphIndex = newIndex,
                 totalParagraphs = paragraphs.size,
-                engineBadge = queueManager.badgeFor(newIndex),
+                engineBadge = source?.badgeLabel ?: queueManager.badgeFor(newIndex),
                 bufferedAheadCount = buffered,
+                activeEngine = source?.engineUsed,
+                activeVoiceLabel = source?.voiceLabel.orEmpty(),
+                isFallbackEngine = source?.isFallback ?: false,
             )
             scope.launch(ioDispatcher) {
                 if (!destroyed) saveProgress(doc.id, newIndex, paragraph.chapterIndex)
@@ -428,6 +520,7 @@ class PlaybackSessionController(
     fun stopPlayback() {
         val prevDocId = currentDocument?.id
         startJob?.cancel()
+        resetJob?.cancel()
         playJob?.cancel()
         prefetchCoordinator.cancelAll()
         sleepTimerJob?.cancel()
@@ -450,7 +543,9 @@ class PlaybackSessionController(
     fun destroy() {
         destroyed = true
         val prevDocId = currentDocument?.id
+        settingsWatchJob?.cancel()
         startJob?.cancel()
+        resetJob?.cancel()
         playJob?.cancel()
         prefetchCoordinator.cancelAll()
         sleepTimerJob?.cancel()
@@ -468,6 +563,7 @@ class PlaybackSessionController(
         if (cancelStartJob) {
             startJob?.cancel()
         }
+        resetJob?.cancel()
         playJob?.cancel()
         prefetchCoordinator.cancelAll()
         queueManager.resetQueue()

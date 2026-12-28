@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -21,6 +22,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.RecordVoiceOver
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,6 +35,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -92,6 +96,7 @@ fun SettingsScreen(
             when (event) {
                 is SettingsEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
                 is SettingsEvent.PlayPreviewFile -> {
+                    app.playbackController.pause()
                     previewPlayer?.release()
                     val mp = MediaPlayer().apply {
                         setDataSource(event.filePath)
@@ -112,7 +117,10 @@ fun SettingsScreen(
         topBar = {
             TopAppBar(
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.size(48.dp),
+                    ) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Назад")
                     }
                 },
@@ -129,42 +137,32 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            EngineSelectorSection(
+            EngineAccordionSection(
                 settings = uiState.settings,
-                onSelectEngine = viewModel::setTtsEngine,
-                onAutoFallbackChange = viewModel::setAutoOfflineFallback,
-            )
-
-            SupertonicSettingsSection(
-                settings = uiState.settings,
+                playbackState = uiState.playbackState,
                 modelState = uiState.modelState,
                 isTestingVoice = uiState.isTestingVoice,
+                onSelectEngine = viewModel::setTtsEngine,
+                onAutoFallbackChange = viewModel::setAutoOfflineFallback,
+                onResetTtsSession = viewModel::resetActiveTtsSession,
                 onStartDownload = viewModel::startModelDownload,
                 onCancelDownload = viewModel::cancelModelDownload,
-                onSpeakerIdChange = viewModel::setSupertonicSpeakerId,
-                onSpeakerIdFinished = viewModel::finishSupertonicSpeakerChange,
+                onSpeakerIdCommit = viewModel::setSupertonicSpeakerId,
                 onStepsChange = viewModel::setSupertonicSteps,
                 onLocalPrefetchPresetClick = { count ->
                     viewModel.setLocalPrefetchCount(count, refreshNow = true)
                 },
-                onLocalPrefetchSliderChange = { count ->
-                    viewModel.setLocalPrefetchCount(count, refreshNow = false)
+                onLocalPrefetchFinished = { count ->
+                    viewModel.setLocalPrefetchCount(count, refreshNow = true)
                 },
-                onLocalPrefetchFinished = viewModel::finishLocalPrefetchChange,
-                onTestVoice = viewModel::testSupertonicVoice,
+                onTestVoice = {
+                    app.playbackController.pause()
+                    viewModel.testSupertonicVoice()
+                },
                 onDeleteModel = viewModel::deleteSupertonicModel,
-            )
-
-            EdgeVoicesSection(
-                selectedVoiceId = uiState.settings.edgeVoiceId,
-                onSelectVoice = viewModel::setEdgeVoiceId,
-            )
-
-            GoogleCloudSection(
-                googleApiKey = uiState.settings.googleApiKey,
-                selectedVoiceId = uiState.settings.googleVoiceId,
-                onSaveApiKey = viewModel::setGoogleApiKey,
-                onSelectVoice = viewModel::setGoogleVoiceId,
+                onSelectEdgeVoice = viewModel::setEdgeVoiceId,
+                onSaveGoogleApiKey = viewModel::setGoogleApiKey,
+                onSelectGoogleVoice = viewModel::setGoogleVoiceId,
             )
 
             Card(
@@ -210,7 +208,7 @@ fun SettingsScreen(
     }
 
     if (uiState.pendingPlaintextApiKeyConsent != null) {
-        androidx.compose.material3.AlertDialog(
+        AlertDialog(
             onDismissRequest = viewModel::dismissPlaintextApiKeyConsent,
             title = { Text("Android Keystore недоступен") },
             text = {
@@ -221,12 +219,12 @@ fun SettingsScreen(
                 )
             },
             confirmButton = {
-                androidx.compose.material3.Button(onClick = viewModel::confirmSaveApiKeyWithoutEncryption) {
+                Button(onClick = viewModel::confirmSaveApiKeyWithoutEncryption) {
                     Text("Сохранить без шифрования")
                 }
             },
             dismissButton = {
-                androidx.compose.material3.TextButton(onClick = viewModel::dismissPlaintextApiKeyConsent) {
+                TextButton(onClick = viewModel::dismissPlaintextApiKeyConsent) {
                     Text("Отмена")
                 }
             },

@@ -256,13 +256,32 @@ class TtsOrchestrator(
         val preferredVoiceKey = voiceKeyForEngine(preferredEngine)
         val preferredExt = engineInstance(preferredEngine)?.fileExtension ?: "mp3"
 
+        val configuredVoiceId: (TtsEngineChoice) -> String = { eng ->
+            when (eng) {
+                TtsEngineChoice.EDGE -> VoiceCatalog.resolveEdgeVoice(settings.edgeVoiceId, language)
+                TtsEngineChoice.GOOGLE_CLOUD -> VoiceCatalog.resolveGoogleVoice(settings.googleVoiceId, language)
+                TtsEngineChoice.SUPERTONIC_OFFLINE -> settings.supertonicSpeakerId.toString()
+                TtsEngineChoice.SYSTEM_ANDROID -> "default"
+            }
+        }
+
         // Re-check cache right inside task in case a sibling finished before we started
         cacheManager.findExact(docId, paragraphIndex, preferredEngine, preferredVoiceKey, preparedText, preferredExt)?.let { cached ->
             ensureEntryActive(entry)
             markTerminalState(entry, SynthesisTaskState.Completed)
             val label = "Кэш (${shortLabel(preferredEngine)})"
+            val voiceLabel = VoiceCatalog.shortVoiceLabel(preferredEngine, configuredVoiceId(preferredEngine))
             updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = false))
-            return Result.success(SynthesisResult(cached, preferredEngine, fromCache = true, badgeLabel = label))
+            return Result.success(
+                SynthesisResult(
+                    file = cached,
+                    engineUsed = preferredEngine,
+                    fromCache = true,
+                    badgeLabel = label,
+                    voiceLabel = voiceLabel,
+                    isFallback = false,
+                ),
+            )
         }
 
         val online = isNetworkAvailable()
@@ -273,8 +292,19 @@ class TtsOrchestrator(
                 ensureEntryActive(entry)
                 markTerminalState(entry, SynthesisTaskState.Completed)
                 val label = "Кэш (${shortLabel(cachedEngine)})"
-                updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = false))
-                return Result.success(SynthesisResult(cached, cachedEngine, fromCache = true, badgeLabel = label))
+                val isFallback = cachedEngine != preferredEngine
+                val voiceLabel = VoiceCatalog.shortVoiceLabel(cachedEngine, configuredVoiceId(cachedEngine))
+                updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = isFallback))
+                return Result.success(
+                    SynthesisResult(
+                        file = cached,
+                        engineUsed = cachedEngine,
+                        fromCache = true,
+                        badgeLabel = label,
+                        voiceLabel = voiceLabel,
+                        isFallback = isFallback,
+                    ),
+                )
             }
         }
 
@@ -286,8 +316,19 @@ class TtsOrchestrator(
                 ensureEntryActive(entry)
                 markTerminalState(entry, SynthesisTaskState.Completed)
                 val label = "Кэш (${shortLabel(cachedEngine)})"
-                updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = false))
-                return Result.success(SynthesisResult(cached, cachedEngine, fromCache = true, badgeLabel = label))
+                val isFallback = cachedEngine != preferredEngine
+                val voiceLabel = VoiceCatalog.shortVoiceLabel(cachedEngine, configuredVoiceId(cachedEngine))
+                updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = isFallback))
+                return Result.success(
+                    SynthesisResult(
+                        file = cached,
+                        engineUsed = cachedEngine,
+                        fromCache = true,
+                        badgeLabel = label,
+                        voiceLabel = voiceLabel,
+                        isFallback = isFallback,
+                    ),
+                )
             }
             markTerminalState(entry, SynthesisTaskState.Failed)
             val msg = "Нет подключения к интернету и офлайн-резерв отключён"
@@ -303,6 +344,8 @@ class TtsOrchestrator(
             val engine = engineInstance(candidate) ?: continue
             val voiceKey = voiceKeyForEngine(candidate)
             val target = cacheManager.targetFile(docId, paragraphIndex, candidate, voiceKey, preparedText, engine.fileExtension)
+            val voiceId = configuredVoiceId(candidate)
+            val voiceLabel = VoiceCatalog.shortVoiceLabel(candidate, voiceId)
 
             // Check cache for this fallback candidate too
             cacheManager.findExact(docId, paragraphIndex, candidate, voiceKey, preparedText, engine.fileExtension)?.let { cached ->
@@ -311,10 +354,19 @@ class TtsOrchestrator(
                 val isFallback = index > 0 || candidate != preferredEngine
                 val label = "Кэш (${shortLabel(candidate)})"
                 updateStatusIfActive(entry, PlaybackEngineStatus.Active(label, isFallback = isFallback))
-                return Result.success(SynthesisResult(cached, candidate, fromCache = true, badgeLabel = label))
+                return Result.success(
+                    SynthesisResult(
+                        file = cached,
+                        engineUsed = candidate,
+                        fromCache = true,
+                        badgeLabel = label,
+                        voiceLabel = voiceLabel,
+                        isFallback = isFallback,
+                    ),
+                )
             }
 
-            val voiceId = when (candidate) {
+            val rawVoiceId = when (candidate) {
                 TtsEngineChoice.EDGE -> settings.edgeVoiceId
                 TtsEngineChoice.GOOGLE_CLOUD -> settings.googleVoiceId
                 TtsEngineChoice.SUPERTONIC_OFFLINE -> settings.supertonicSpeakerId.toString()
@@ -325,14 +377,14 @@ class TtsOrchestrator(
                 engine.synthesizeToFile(
                     text = preparedText,
                     language = language,
-                    voiceId = voiceId,
+                    voiceId = rawVoiceId,
                     outputFile = target,
                     priorityToken = entry.priorityToken,
                     onStateChanged = { newState -> updateEntryState(entry, newState) },
                 )
             } else {
                 updateEntryState(entry, SynthesisTaskState.Running)
-                engine.synthesizeToFile(preparedText, language, voiceId, target)
+                engine.synthesizeToFile(preparedText, language, rawVoiceId, target)
             }
 
             val err = result.exceptionOrNull()
@@ -361,6 +413,8 @@ class TtsOrchestrator(
                         engineUsed = candidate,
                         fromCache = false,
                         badgeLabel = label,
+                        voiceLabel = voiceLabel,
+                        isFallback = isFallback,
                     ),
                 )
             } else {

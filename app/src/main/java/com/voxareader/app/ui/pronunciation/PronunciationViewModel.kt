@@ -25,6 +25,8 @@ private const val DEFAULT_PREVIEW_INPUT = "Новый API и JSON работаю
 
 data class PronunciationUiState(
     val rules: List<PronunciationRuleEntity> = emptyList(),
+    val searchQuery: String = "",
+    val filteredRules: List<PronunciationRuleEntity> = emptyList(),
     val previewInput: String = DEFAULT_PREVIEW_INPUT,
     val previewOutput: String = DEFAULT_PREVIEW_INPUT,
 )
@@ -42,15 +44,31 @@ class PronunciationViewModel(
 ) : ViewModel() {
 
     private val previewInputFlow = MutableStateFlow(DEFAULT_PREVIEW_INPUT)
+    private val searchQueryFlow = MutableStateFlow("")
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events: SharedFlow<String> = _events.asSharedFlow()
+
+    private val _undoEvents = MutableSharedFlow<PronunciationRuleEntity>(extraBufferCapacity = 4)
+    val undoEvents: SharedFlow<PronunciationRuleEntity> = _undoEvents.asSharedFlow()
 
     val uiState: StateFlow<PronunciationUiState> = combine(
         rulesFlow,
         previewInputFlow,
-    ) { rules, previewInput ->
+        searchQueryFlow,
+    ) { rules, previewInput, searchQuery ->
+        val q = searchQuery.trim()
+        val filtered = if (q.isEmpty()) {
+            rules
+        } else {
+            rules.filter {
+                it.pattern.contains(q, ignoreCase = true) ||
+                    it.replacement.contains(q, ignoreCase = true)
+            }
+        }
         PronunciationUiState(
             rules = rules,
+            searchQuery = searchQuery,
+            filteredRules = filtered,
             previewInput = previewInput,
             previewOutput = TextPreprocessor.applyRules(previewInput, rules),
         )
@@ -64,6 +82,10 @@ class PronunciationViewModel(
 
     fun setPreviewInput(input: String) {
         previewInputFlow.value = input
+    }
+
+    fun setSearchQuery(query: String) {
+        searchQueryFlow.value = query
     }
 
     fun addDefaultRules(showCountMessage: Boolean = true) {
@@ -101,10 +123,25 @@ class PronunciationViewModel(
 
     fun deleteRule(ruleId: Long) {
         viewModelScope.launch {
-            withContext(ioDispatcher) {
+            val deleted = withContext(ioDispatcher) {
+                val target = getAllRules().firstOrNull { it.id == ruleId }
                 deleteRuleById(ruleId)
+                target
             }
             onRulesChanged()
+            if (deleted != null) {
+                _undoEvents.tryEmit(deleted)
+            }
+        }
+    }
+
+    fun restoreRule(rule: PronunciationRuleEntity) {
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                insertRule(rule)
+            }
+            onRulesChanged()
+            _events.tryEmit("Восстановлено: ${rule.pattern}")
         }
     }
 

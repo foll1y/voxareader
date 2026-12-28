@@ -8,6 +8,7 @@ import com.voxareader.app.data.backup.BackupManager
 import com.voxareader.app.data.prefs.AppSettings
 import com.voxareader.app.data.prefs.ThemeMode
 import com.voxareader.app.data.prefs.TtsEngineChoice
+import com.voxareader.app.playback.PlaybackUiState
 import com.voxareader.app.tts.ModelDownloadState
 import com.voxareader.app.util.BoundedInputReader
 import com.voxareader.app.util.CrashLogManager
@@ -37,6 +38,7 @@ data class SettingsUiState(
     val isTestingVoice: Boolean = false,
     val lastCrash: String? = null,
     val pendingPlaintextApiKeyConsent: String? = null,
+    val playbackState: PlaybackUiState = PlaybackUiState(),
 )
 
 sealed interface SettingsEvent {
@@ -75,6 +77,8 @@ class SettingsViewModel(
     private val exportBackupToStreamAction: (suspend (OutputStream) -> Unit)? = null,
     private val importBackupFromStreamAction: (suspend (InputStream) -> String)? = null,
     private val setGoogleApiKeyWithConsentAction: (suspend (String, Boolean) -> Unit)? = null,
+    playbackStateFlow: StateFlow<PlaybackUiState> = MutableStateFlow(PlaybackUiState()),
+    private val resetTtsSessionAction: (Boolean) -> Unit = {},
 ) : ViewModel() {
 
     private val cacheBytesFlow = MutableStateFlow(0L)
@@ -105,7 +109,8 @@ class SettingsViewModel(
         settingsFlow,
         modelStateFlow,
         localFlow,
-    ) { settings, modelState, local ->
+        playbackStateFlow,
+    ) { settings, modelState, local, playbackState ->
         SettingsUiState(
             settings = settings,
             modelState = modelState,
@@ -113,6 +118,7 @@ class SettingsViewModel(
             isTestingVoice = local.isTestingVoice,
             lastCrash = local.lastCrash,
             pendingPlaintextApiKeyConsent = local.pendingPlaintextApiKeyConsent,
+            playbackState = playbackState,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -131,8 +137,12 @@ class SettingsViewModel(
     fun setTtsEngine(engine: TtsEngineChoice) {
         viewModelScope.launch {
             setTtsEngineAction(engine)
-            refreshQueueAction(true)
         }
+    }
+
+    fun resetActiveTtsSession() {
+        resetTtsSessionAction(false)
+        _events.tryEmit(SettingsEvent.ShowMessage("TTS-сессия сброшена"))
     }
 
     fun setAutoOfflineFallback(enabled: Boolean) {
@@ -156,13 +166,12 @@ class SettingsViewModel(
     }
 
     fun finishSupertonicSpeakerChange() {
-        refreshQueueAction(true)
+        // PlaybackSessionController reacts automatically to TtsConfigSignature changes
     }
 
     fun setSupertonicSteps(steps: Int) {
         viewModelScope.launch {
             setSupertonicStepsAction(steps)
-            refreshQueueAction(true)
         }
     }
 
@@ -206,7 +215,6 @@ class SettingsViewModel(
     fun setEdgeVoiceId(voiceId: String) {
         viewModelScope.launch {
             setEdgeVoiceIdAction(voiceId)
-            refreshQueueAction(true)
         }
     }
 
@@ -261,7 +269,6 @@ class SettingsViewModel(
     fun setGoogleVoiceId(voiceId: String) {
         viewModelScope.launch {
             setGoogleVoiceIdAction(voiceId)
-            refreshQueueAction(true)
         }
     }
 
@@ -426,6 +433,8 @@ class SettingsViewModel(
                         setGoogleApiKeyWithConsentAction = { key, allowPlain ->
                             repo.setGoogleApiKey(key, allowPlaintextFallback = allowPlain)
                         },
+                        playbackStateFlow = app.playbackController.state,
+                        resetTtsSessionAction = { clearCache -> app.playbackController.resetTtsSession(clearCache) },
                     ) as T
                 }
             }

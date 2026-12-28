@@ -125,7 +125,12 @@ class LibraryViewModel(
         localStateFlow,
         livePlayerFlow,
     ) { core, local, (playback, download) ->
+        val heroDoc = core.documents.firstOrNull { it.id == playback.documentId }
+            ?: core.documents.firstOrNull()
         val filtered = core.documents.filter { doc ->
+            if (local.searchQuery.isBlank() && heroDoc != null && doc.id == heroDoc.id) {
+                return@filter false
+            }
             val matchesFilter = when (local.filter) {
                 LibraryFilter.ALL -> true
                 LibraryFilter.ARTICLES ->
@@ -141,8 +146,6 @@ class LibraryViewModel(
                 doc.author.contains(local.searchQuery, ignoreCase = true)
             matchesFilter && matchesQuery
         }
-        val heroDoc = core.documents.firstOrNull { it.id == playback.documentId }
-            ?: core.documents.firstOrNull()
         val statusHint = if (core.modelState is ModelDownloadState.Ready) {
             "Supertonic 3 готов"
         } else {

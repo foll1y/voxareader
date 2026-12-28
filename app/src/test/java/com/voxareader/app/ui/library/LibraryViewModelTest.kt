@@ -88,11 +88,11 @@ class LibraryViewModelTest {
         advanceUntilIdle()
 
         assertEquals(2L, vm.uiState.value.heroDocument?.id)
-        assertEquals(3, vm.uiState.value.filteredDocuments.size)
+        assertEquals(listOf(1L, 3L), vm.uiState.value.filteredDocuments.map { it.id })
 
         vm.setFilter(LibraryFilter.BOOKS)
         advanceUntilIdle()
-        assertEquals(listOf(2L), vm.uiState.value.filteredDocuments.map { it.id })
+        assertEquals(emptyList<Long>(), vm.uiState.value.filteredDocuments.map { it.id })
 
         vm.setFilter(LibraryFilter.ARTICLES)
         advanceUntilIdle()

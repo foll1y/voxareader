@@ -134,7 +134,7 @@ fun LibraryScreen(
                         start = 16.dp,
                         end = 16.dp,
                         top = 4.dp,
-                        bottom = 112.dp,
+                        bottom = if (uiState.playbackState.documentId != null) 168.dp else 96.dp,
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -231,37 +231,25 @@ fun LibraryScreen(
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
-                .padding(bottom = 84.dp),
+                .padding(bottom = if (uiState.playbackState.documentId != null) 156.dp else 88.dp),
         )
 
-        Row(
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.End,
         ) {
-            if (uiState.playbackState.documentId != null) {
-                MiniPlayerBar(
-                    state = uiState.playbackState,
-                    onOpenDocument = onOpenDocument,
-                    onTogglePlay = viewModel::toggleMiniPlayer,
-                    onNext = viewModel::nextParagraph,
-                    onClose = viewModel::stopPlayback,
-                    modifier = Modifier.weight(1f),
-                )
-            } else {
-                Spacer(modifier = Modifier.weight(1f))
-            }
             Surface(
                 onClick = { showAddSheet = true },
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 shadowElevation = 10.dp,
-                modifier = Modifier.size(54.dp),
+                modifier = Modifier.size(56.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
@@ -270,6 +258,16 @@ fun LibraryScreen(
                         modifier = Modifier.size(26.dp),
                     )
                 }
+            }
+            if (uiState.playbackState.documentId != null) {
+                MiniPlayerBar(
+                    state = uiState.playbackState,
+                    onOpenDocument = onOpenDocument,
+                    onTogglePlay = viewModel::toggleMiniPlayer,
+                    onNext = viewModel::nextParagraph,
+                    onClose = viewModel::stopPlayback,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         }
     }

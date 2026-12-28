@@ -9,6 +9,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -46,35 +47,39 @@ fun EqualizerBars(
     color: Color = MaterialTheme.colorScheme.primary,
     modifier: Modifier = Modifier,
 ) {
-    val transition = rememberInfiniteTransition(label = "eq")
-    val bar1 by transition.animateFloat(
-        initialValue = 0.28f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 480, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq1",
-    )
-    val bar2 by transition.animateFloat(
-        initialValue = 0.95f,
-        targetValue = 0.30f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 580, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq2",
-    )
-    val bar3 by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.88f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 430, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "eq3",
-    )
-    val heights = if (isPlaying) listOf(bar1, bar2, bar3) else listOf(0.35f, 0.50f, 0.32f)
+    val heights = if (isPlaying) {
+        val transition = rememberInfiniteTransition(label = "eq")
+        val bar1 by transition.animateFloat(
+            initialValue = 0.28f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq1",
+        )
+        val bar2 by transition.animateFloat(
+            initialValue = 0.95f,
+            targetValue = 0.30f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 580, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq2",
+        )
+        val bar3 by transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 0.88f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 430, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "eq3",
+        )
+        listOf(bar1, bar2, bar3)
+    } else {
+        listOf(0.35f, 0.50f, 0.32f)
+    }
 
     Row(
         modifier = modifier.height(14.dp),
@@ -152,20 +157,28 @@ fun CircularGlassIconButton(
     modifier: Modifier = Modifier,
     size: Dp = 40.dp,
 ) {
-    Surface(
-        onClick = onClick,
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
-        modifier = modifier.size(size),
+    val touchSize = if (size < 48.dp) 48.dp else size
+    Box(
+        modifier = modifier
+            .size(touchSize)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = tint,
-                modifier = Modifier.size(20.dp),
-            )
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.voxaColors.glassBorder),
+            modifier = Modifier.size(size),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = tint,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
     }
 }
@@ -175,4 +188,15 @@ fun shortEngineDisplayName(engine: TtsEngineChoice): String = when (engine) {
     TtsEngineChoice.EDGE -> "Edge Neural"
     TtsEngineChoice.GOOGLE_CLOUD -> "Google TTS"
     TtsEngineChoice.SYSTEM_ANDROID -> "Системный"
+}
+
+fun formatActiveSourceBadge(state: com.voxareader.app.playback.PlaybackUiState): String {
+    val engine = state.activeEngine
+    if (engine == null) {
+        return state.engineBadge
+    }
+    val engineName = shortEngineDisplayName(engine)
+    val voice = state.activeVoiceLabel.takeIf { it.isNotBlank() }
+    val base = if (voice != null) "$engineName · $voice" else engineName
+    return if (state.isFallbackEngine) "Fallback: $base" else base
 }

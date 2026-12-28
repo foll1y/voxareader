@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ReaderUiState(
     val documentId: Long = -1L,
@@ -85,10 +86,38 @@ data class ReaderUiState(
         )
 
     val chipEngineLabel: String
-        get() = if (isThisDocActive && playbackState.engineBadge.contains("резерв")) {
-            playbackState.engineBadge
+        get() = if (isThisDocActive && playbackState.isFallbackEngine) {
+            playbackState.engineBadge.ifBlank { "Fallback" }
+        } else if (isThisDocActive && playbackState.activeEngine != null) {
+            shortEngineDisplayName(playbackState.activeEngine)
         } else {
             shortEngineDisplayName(settings.ttsEngine)
+        }
+
+    val isFallbackActive: Boolean
+        get() = isThisDocActive && playbackState.isFallbackEngine
+
+    val activeSourceLabel: String
+        get() {
+            val engine = if (isThisDocActive && playbackState.activeEngine != null) {
+                playbackState.activeEngine
+            } else {
+                settings.ttsEngine
+            }
+            val voice = if (isThisDocActive && playbackState.activeVoiceLabel.isNotBlank()) {
+                playbackState.activeVoiceLabel
+            } else {
+                when (engine) {
+                    com.voxareader.app.data.prefs.TtsEngineChoice.EDGE ->
+                        com.voxareader.app.tts.VoiceCatalog.shortVoiceLabel(engine, settings.edgeVoiceId)
+                    com.voxareader.app.data.prefs.TtsEngineChoice.GOOGLE_CLOUD ->
+                        com.voxareader.app.tts.VoiceCatalog.shortVoiceLabel(engine, settings.googleVoiceId)
+                    com.voxareader.app.data.prefs.TtsEngineChoice.SUPERTONIC_OFFLINE ->
+                        com.voxareader.app.tts.VoiceCatalog.shortVoiceLabel(engine, settings.supertonicSpeakerId.toString())
+                    com.voxareader.app.data.prefs.TtsEngineChoice.SYSTEM_ANDROID -> "Системный голос"
+                }
+            }
+            return "${shortEngineDisplayName(engine)} · $voice"
         }
 }
 
@@ -119,6 +148,12 @@ class ReaderViewModel(
     private val cancelDownloadAction: () -> Unit,
     private val clearDownloadMessageAction: () -> Unit,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val resetTtsSessionAction: (Boolean) -> Unit = {},
+    private val setReaderFontSizeSpAction: suspend (Int) -> Unit = {},
+    private val setFocusReadingDimmingAction: suspend (Boolean) -> Unit = {},
+    private val setReaderTapModeAction: suspend (com.voxareader.app.data.prefs.ReaderTapMode) -> Unit = {},
+    private val setThemeModeAction: suspend (com.voxareader.app.data.prefs.ThemeMode) -> Unit = {},
+    private val insertPronunciationRuleAction: suspend (com.voxareader.app.data.db.PronunciationRuleEntity) -> Unit = {},
 ) : ViewModel() {
 
     private val _events = MutableSharedFlow<ReaderEvent>(extraBufferCapacity = 8)
@@ -278,6 +313,49 @@ class ReaderViewModel(
         }
     }
 
+    fun resetTtsSession(clearDocCache: Boolean) {
+        resetTtsSessionAction(clearDocCache)
+    }
+
+    fun setReaderFontSizeSp(sizeSp: Int) {
+        viewModelScope.launch { setReaderFontSizeSpAction(sizeSp) }
+    }
+
+    fun setFocusReadingDimming(enabled: Boolean) {
+        viewModelScope.launch { setFocusReadingDimmingAction(enabled) }
+    }
+
+    fun setReaderTapMode(mode: com.voxareader.app.data.prefs.ReaderTapMode) {
+        viewModelScope.launch { setReaderTapModeAction(mode) }
+    }
+
+    fun setThemeMode(mode: com.voxareader.app.data.prefs.ThemeMode) {
+        viewModelScope.launch { setThemeModeAction(mode) }
+    }
+
+    fun addPronunciationRule(pattern: String, replacement: String, isRegex: Boolean) {
+        val trimmedPattern = pattern.trim()
+        val validation = com.voxareader.app.parser.TextPreprocessor.validateRule(trimmedPattern, replacement, isRegex)
+        if (validation is com.voxareader.app.parser.TextPreprocessor.RuleValidationResult.Invalid) {
+            _events.tryEmit(ReaderEvent.ShowMessage(validation.reason))
+            return
+        }
+        viewModelScope.launch {
+            withContext(ioDispatcher) {
+                insertPronunciationRuleAction(
+                    com.voxareader.app.data.db.PronunciationRuleEntity(
+                        pattern = trimmedPattern,
+                        replacement = replacement,
+                        isRegex = isRegex,
+                        enabled = true,
+                    ),
+                )
+            }
+            resetTtsSessionAction(false)
+            _events.tryEmit(ReaderEvent.ShowMessage("Добавлено в словарь: $trimmedPattern"))
+        }
+    }
+
     companion object {
         fun factory(app: VoxaReaderApp, documentId: Long): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
@@ -285,13 +363,15 @@ class ReaderViewModel(
                 override fun <T : ViewModel> create(modelClass: Class<T>): T {
                     val docDao = app.database.documentDao()
                     val bookmarkDao = app.database.bookmarkDao()
+                    val ruleDao = app.database.pronunciationRuleDao()
+                    val repo = app.settingsRepository
                     return ReaderViewModel(
                         documentId = documentId,
                         documentFlow = docDao.observeDocument(documentId),
                         chaptersFlow = docDao.observeChapters(documentId),
                         paragraphsFlow = docDao.observeParagraphs(documentId),
                         bookmarksFlow = bookmarkDao.observeBookmarks(documentId),
-                        settingsFlow = app.settingsRepository.settingsFlow,
+                        settingsFlow = repo.settingsFlow,
                         playbackStateFlow = app.playbackController.state,
                         downloadStateFlow = app.audioDownloadManager.state,
                         touchLastOpenedAction = { id -> docDao.touchLastOpened(id) },
@@ -307,6 +387,12 @@ class ReaderViewModel(
                         downloadRangeAction = { id, chapter -> app.audioDownloadManager.downloadRange(id, chapter) },
                         cancelDownloadAction = { app.audioDownloadManager.cancel() },
                         clearDownloadMessageAction = { app.audioDownloadManager.clearMessage() },
+                        resetTtsSessionAction = { clearCache -> app.playbackController.resetTtsSession(clearCache) },
+                        setReaderFontSizeSpAction = { size -> repo.setReaderFontSizeSp(size) },
+                        setFocusReadingDimmingAction = { enabled -> repo.setFocusReadingDimming(enabled) },
+                        setReaderTapModeAction = { mode -> repo.setReaderTapMode(mode) },
+                        setThemeModeAction = { mode -> repo.setThemeMode(mode) },
+                        insertPronunciationRuleAction = { rule -> ruleDao.insert(rule) },
                     ) as T
                 }
             }

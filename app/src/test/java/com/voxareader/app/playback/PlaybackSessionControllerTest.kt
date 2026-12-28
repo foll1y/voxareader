@@ -197,6 +197,7 @@ class PlaybackSessionControllerTest {
         var online: Boolean = true,
         var supertonicReady: Boolean = true,
         var memoryTight: Boolean = false,
+        val settingsFlow: kotlinx.coroutines.flow.MutableStateFlow<AppSettings>? = null,
         edgeEngine: TtsEngine,
         googleEngine: TtsEngine,
         supertonicEngine: TtsEngine,
@@ -225,7 +226,7 @@ class PlaybackSessionControllerTest {
             supertonicEngine = supertonicEngine,
             isNetworkAvailable = { online },
             isSupertonicReady = { supertonicReady },
-            settingsProvider = { settings },
+            settingsProvider = { settingsFlow?.value ?: settings },
             synthesisScope = scope,
         )
 
@@ -237,7 +238,7 @@ class PlaybackSessionControllerTest {
             cacheCoordinator = cacheCoordinator,
             ttsOrchestrator = orchestrator,
             player = player,
-            settingsProvider = { settings },
+            settingsProvider = { settingsFlow?.value ?: settings },
             isSupertonicReady = { supertonicReady },
             isMemoryTight = { memoryTight },
             isDestroyed = { destroyed },
@@ -253,11 +254,15 @@ class PlaybackSessionControllerTest {
             player = player,
             scope = scope,
             ioDispatcher = dispatcher,
-            settingsProvider = { settings },
+            settingsProvider = { settingsFlow?.value ?: settings },
             loadDocument = { docs[it] },
             loadParagraphs = { paragraphsByDoc[it].orEmpty() },
             saveProgress = { d, p, c -> savedProgress.add(Triple(d, p, c)) },
-            saveSpeed = { sp -> settings = settings.copy(playbackSpeed = sp) },
+            saveSpeed = { sp ->
+                settings = settings.copy(playbackSpeed = sp)
+                settingsFlow?.let { it.value = it.value.copy(playbackSpeed = sp) }
+            },
+            settingsFlow = settingsFlow,
         )
 
         fun destroyAll() {
@@ -279,6 +284,7 @@ class PlaybackSessionControllerTest {
         docCount: Int = 10,
         online: Boolean = true,
         supertonicReady: Boolean = true,
+        settingsFlow: kotlinx.coroutines.flow.MutableStateFlow<AppSettings>? = null,
         edgeEngine: FakeTtsEngine = FakeTtsEngine(TtsEngineChoice.EDGE, "mp3"),
         googleEngine: FakeTtsEngine = FakeTtsEngine(TtsEngineChoice.GOOGLE_CLOUD, "mp3"),
         supertonicEngine: FakeTtsEngine = FakeTtsEngine(TtsEngineChoice.SUPERTONIC_OFFLINE, "wav"),
@@ -297,6 +303,7 @@ class PlaybackSessionControllerTest {
             settings = settings,
             online = online,
             supertonicReady = supertonicReady,
+            settingsFlow = settingsFlow,
             edgeEngine = edgeEngine,
             googleEngine = googleEngine,
             supertonicEngine = supertonicEngine,
@@ -699,6 +706,147 @@ class PlaybackSessionControllerTest {
 
             assertEquals(snapshotBeforeDestroy, h.stateStore.snapshot())
             assertEquals(0, h.orchestrator.debugInFlightCount())
+        } finally {
+            h.destroyAll()
+        }
+    }
+
+    @Test
+    fun `15 switchesEngineViaSettingsFlowCancelsInFlightAndResetsQueueImmediately`() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val edgePrefetchEntered = CompletableDeferred<Unit>()
+        val edgePrefetchGate = CompletableDeferred<Unit>()
+        val edge = FakeTtsEngine(
+            engineType = TtsEngineChoice.EDGE,
+            fileExtension = "mp3",
+            onSynth = { text, _ ->
+                if (text == "Текст 1") {
+                    edgePrefetchEntered.complete(Unit)
+                    edgePrefetchGate.await()
+                }
+            },
+        )
+        val supertonic = FakeTtsEngine(TtsEngineChoice.SUPERTONIC_OFFLINE, "wav")
+        val settingsFlow = kotlinx.coroutines.flow.MutableStateFlow(
+            AppSettings(
+                ttsEngine = TtsEngineChoice.EDGE,
+                paragraphPauseMs = ParagraphPausePreset.SEAMLESS.ms,
+                localPrefetchCount = 5,
+                prefetchCount = 2,
+            ),
+        )
+        val h = buildHarness(
+            d,
+            docCount = 4,
+            settings = settingsFlow.value,
+            settingsFlow = settingsFlow,
+            edgeEngine = edge,
+            supertonicEngine = supertonic,
+        )
+        try {
+            h.controller.initializeSettings()
+            testScheduler.runCurrent()
+
+            h.controller.playOrSeekDocument(1L, 0)
+            testScheduler.advanceUntilIdle()
+            assertEquals(TtsEngineChoice.EDGE, h.stateStore.snapshot().activeEngine)
+            assertTrue(edgePrefetchEntered.isCompleted)
+            assertTrue(h.player.items.any { it.file.extension == "mp3" })
+
+            settingsFlow.value = settingsFlow.value.copy(
+                ttsEngine = TtsEngineChoice.SUPERTONIC_OFFLINE,
+                supertonicSpeakerId = 2,
+            )
+            testScheduler.runCurrent()
+            edgePrefetchGate.complete(Unit)
+            advanceUntilIdle()
+
+            val snap = h.stateStore.snapshot()
+            assertTrue(supertonic.calls.get() >= 1)
+            assertEquals(TtsEngineChoice.SUPERTONIC_OFFLINE, snap.activeEngine)
+            assertTrue("Expected voice label to contain Елена, was: ${snap.activeVoiceLabel}", snap.activeVoiceLabel.contains("Елена"))
+            assertFalse(snap.isFallbackEngine)
+            assertTrue(snap.isPlaying)
+            assertTrue(h.player.items.isNotEmpty())
+            assertTrue(h.player.items.all { it.file.extension == "wav" })
+            assertEquals(0, h.orchestrator.debugInFlightCount())
+        } finally {
+            h.destroyAll()
+        }
+    }
+
+    @Test
+    fun `16 resetTtsSessionWithClearDocCacheDeletesCacheAndResynthesizes`() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val supertonic = FakeTtsEngine(TtsEngineChoice.SUPERTONIC_OFFLINE, "wav")
+        val h = buildHarness(d, docCount = 2, supertonicEngine = supertonic)
+        try {
+            h.controller.playOrSeekDocument(1L, 0)
+            advanceUntilIdle()
+            assertTrue(h.cacheManager.countCachedParagraphs(1L) >= 1)
+            val callsBefore = supertonic.calls.get()
+
+            h.controller.resetTtsSession(clearDocCache = true)
+            advanceUntilIdle()
+
+            val snap = h.stateStore.snapshot()
+            assertTrue(supertonic.calls.get() > callsBefore)
+            assertTrue(snap.isPlaying)
+            assertEquals(TtsEngineChoice.SUPERTONIC_OFFLINE, snap.activeEngine)
+            assertFalse(snap.isFallbackEngine)
+        } finally {
+            h.destroyAll()
+        }
+    }
+
+    @Test
+    fun `17 resetTtsSessionWhilePausedClearsStaleQueueWithoutAutoPlay`() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val edge = FakeTtsEngine(TtsEngineChoice.EDGE, "mp3")
+        val supertonic = FakeTtsEngine(TtsEngineChoice.SUPERTONIC_OFFLINE, "wav")
+        val settingsFlow = kotlinx.coroutines.flow.MutableStateFlow(
+            AppSettings(
+                ttsEngine = TtsEngineChoice.EDGE,
+                paragraphPauseMs = ParagraphPausePreset.SEAMLESS.ms,
+                localPrefetchCount = 5,
+                prefetchCount = 2,
+            ),
+        )
+        val h = buildHarness(
+            d,
+            docCount = 2,
+            settings = settingsFlow.value,
+            settingsFlow = settingsFlow,
+            edgeEngine = edge,
+            supertonicEngine = supertonic,
+        )
+        try {
+            h.controller.initializeSettings()
+            testScheduler.runCurrent()
+
+            h.controller.playOrSeekDocument(1L, 0)
+            advanceUntilIdle()
+            assertTrue(h.player.isPlaying)
+
+            h.controller.pause()
+            assertFalse(h.player.isPlaying)
+
+            settingsFlow.value = settingsFlow.value.copy(ttsEngine = TtsEngineChoice.SUPERTONIC_OFFLINE)
+            h.controller.resetTtsSession(clearDocCache = false)
+            advanceUntilIdle()
+
+            assertEquals(0, h.player.mediaItemCount)
+            assertFalse(h.player.isPlaying)
+            assertFalse(h.stateStore.snapshot().isPlaying)
+            assertEquals(0, supertonic.calls.get())
+
+            h.controller.togglePlayPause()
+            advanceUntilIdle()
+
+            assertTrue(supertonic.calls.get() >= 1)
+            assertTrue(h.player.isPlaying)
+            assertEquals(TtsEngineChoice.SUPERTONIC_OFFLINE, h.stateStore.snapshot().activeEngine)
+            assertFalse(h.stateStore.snapshot().isFallbackEngine)
         } finally {
             h.destroyAll()
         }
